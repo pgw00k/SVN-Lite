@@ -23,7 +23,8 @@ type Manifest struct {
 	Repository string                `json:"repository"`
 	Revision   int64                 `json:"revision"`
 	LastSync   time.Time             `json:"last_sync"`
-	Files      map[string]FileRecord `json:"files"`
+	Inventory  string                `json:"inventory"` // "none" or "full"
+	Files      map[string]FileRecord `json:"files,omitempty"`
 }
 
 func hashFile(path string) (FileRecord, error) {
@@ -41,7 +42,7 @@ func hashFile(path string) (FileRecord, error) {
 }
 
 func buildManifest(root, repository string, revision int64) (*Manifest, error) {
-	m := &Manifest{Version: 1, Repository: repository, Revision: revision, LastSync: time.Now().UTC(), Files: map[string]FileRecord{}}
+	m := &Manifest{Version: 1, Repository: repository, Revision: revision, LastSync: time.Now().UTC(), Inventory: "full", Files: map[string]FileRecord{}}
 	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -134,8 +135,21 @@ func loadManifest(root string) (*Manifest, error) {
 	if m.Version != 1 {
 		return nil, fmt.Errorf("unsupported manifest version %d", m.Version)
 	}
-	if m.Repository == "" || m.Revision < 0 || m.Files == nil {
+	if m.Repository == "" || m.Revision < 0 {
 		return nil, fmt.Errorf("invalid manifest metadata")
+	}
+	if m.Inventory == "" {
+		if len(m.Files) > 0 {
+			m.Inventory = "full"
+		} else {
+			m.Inventory = "none"
+		}
+	}
+	if m.Inventory != "none" && m.Inventory != "full" {
+		return nil, fmt.Errorf("unsupported inventory mode %q", m.Inventory)
+	}
+	if m.Inventory == "none" {
+		m.Files = nil
 	}
 	for rel := range m.Files {
 		if err := validateRel(rel); err != nil {

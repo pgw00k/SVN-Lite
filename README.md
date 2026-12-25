@@ -143,3 +143,122 @@ It exports from the local working copy into a sibling staging directory (so it d
 If the working copy is dirty, first inspect it with `svn status`, then commit or revert changes and remove unversioned/ignored files. If you only want to create an SVN-Lite snapshot while keeping the original working copy, use `svn export E:\OldSVNProject E:\OldSVNProject-export` and then `svn-lite adopt` on the export with the detected URL/revision.
 
 The migration checks uniform base revisions and rejects switched/external URLs. Repositories using complex `svn:externals` should be tested separately; this version does not promise recursive external management.
+
+
+## V0.2.3: large-directory fast adoption
+
+For large trees, `adopt` is metadata-only: it writes the repository URL and declared revision without recursively walking the directory or hashing files. This makes adoption independent of whether the directory contains ten files or one million files (apart from filesystem metadata access to the root).
+
+The manifest now has an `inventory` field:
+- `none`: revision-only mode; no full file baseline is stored. `update` only processes SVN paths changed since the declared revision and does not hash the whole local tree afterward.
+- `full`: a full SHA-256 file inventory exists and `verify` can compare files against it.
+
+In `inventory=none` mode, `verify` intentionally reports that a full baseline is unavailable instead of silently claiming success or scanning hundreds of GB. This is expected behavior, not an error in adoption. A future opt-in `index` command can build a full inventory with progress reporting when desired.
+
+Checkout and reset also write revision-only metadata, avoiding a second full read of all downloaded files. The migration command still has to materialize an export of a working copy and can therefore require substantial extra disk space and I/O.
+
+
+## V0.3.0: SQLite file index and explicit full scans
+
+SVN-Lite now uses `.svn-lite.db` (SQLite) for the optional file verification index. The database contains:
+- `metadata`: repository URL, declared revision, inventory mode, schema version and index timestamp.
+- `files`: relative path, size, modification time, SHA-256 and file mode.
+
+`adopt`, `checkout`, and ordinary `update` do not recursively hash the tree. They maintain revision metadata only. An update invalidates an existing full file index rather than doing an implicit full rescan; run `index` again when you explicitly want a new baseline.
+
+Build now requires downloading the Go dependency `modernc.org/sqlite` ([pkg.go.dev](https://pkg.go.dev/modernc.org/sqlite)) once:
+
+```powershell
+go mod tidy
+go build -o svn-lite.exe ./cmd/svn-lite
+```
+
+Explicit full indexing (reads every regular file and calculates SHA-256):
+
+```powershell
+svn-lite.exe index --target E:\MyProject --workers 8 --progress-every 2s
+```
+
+Explicit full verification (reads and hashes every regular file and compares it with SQLite):
+
+```powershell
+svn-lite.exe verify --target E:\MyProject --workers 8 --progress-every 2s
+```
+
+`index` is transactional: the old SQLite file index remains in place until the new scan succeeds and commits. It uses a bounded worker queue, so it does not keep one million file records in memory. Progress is reported by files completed and elapsed time. On a multi-hundred-GB tree, full indexing/verification can still take a long time and generate substantial disk I/O; it is opt-in only.
+
+After an SVN update, the current SQLite file inventory is marked `none`, because changed paths may invalidate the previous baseline. Revision metadata remains current. Run `index` again to rebuild the complete verification baseline.
+
+SQLite is used as a local metadata/index database; it is not an SVN working-copy database and does not store file contents or historical versions.
+
+
+### Recommended workflow for very large projects
+
+```powershell
+# Fast metadata-only adoption; does not scan the tree
+svn-lite.exe adopt --target E:\MyProject --url https://svn.example.com/project --revision 1500
+
+# Ordinary incremental sync; only changed paths are fetched
+svn-lite.exe update --target E:\MyProject
+
+# Only when you explicitly want a full SHA-256 baseline:
+svn-lite.exe index --target E:\MyProject --workers 8 --progress-every 5s
+
+# Only when you explicitly want a full integrity audit:
+svn-lite.exe verify --target E:\MyProject --workers 8 --progress-every 5s
+```
+
+The SQLite index is stored in `.svn-lite.db`. The file index is invalidated after an update that changes paths, so a later full verification requires an explicit re-index. If an update has no file changes, the existing file index remains valid and only the revision metadata is advanced.
+
+
+## SQLite driver setup and build troubleshooting
+
+SQLite driver documentation: https://pkg.go.dev/modernc.org/sqlite
+
+The source imports the driver with:
+
+```go
+import _ "modernc.org/sqlite"
+```
+
+The pinned dependency is `modernc.org/sqlite v1.34.5` in `go.mod`. Do not replace it with the pkg.go.dev URL; pkg.go.dev is documentation, while Go downloads the module through a Go module proxy.
+
+### Build on a machine with access to the Go module proxy
+
+```powershell
+cd E:\SVN-Lite
+go env -w GOPROXY=https://proxy.golang.org,direct
+go mod download
+go mod tidy
+go test ./...
+go build -o svn-lite.exe ./cmd/svn-lite
+```
+
+If `proxy.golang.org` is unreachable in your network, try a reachable proxy, for example:
+
+```powershell
+go env -w GOPROXY=https://goproxy.cn,direct
+go mod download
+go mod tidy
+```
+
+If the build machine is offline, run `go mod download` on a connected machine with the same Go version and OS-independent module requirements, then transfer the populated Go module cache (or use an internal Go module proxy) to the offline machine. `go mod tidy` cannot succeed without the module source and its transitive dependencies.
+
+### Verify dependency resolution
+
+```powershell
+go list -m all
+go list -f "{{.Dir}}" modernc.org/sqlite
+```
+
+The second command should print the local module-cache directory for `modernc.org/sqlite`.
+
+If `go mod tidy` still fails, capture the complete output of:
+
+```powershell
+go version
+go env GOPROXY GOSUMDB GOPATH
+go mod tidy -v
+```
+
+Do not remove the SQLite dependency: `.svn-lite.db` requires a functioning SQLite driver.

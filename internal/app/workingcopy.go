@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type workingCopyInfoXML struct {
@@ -196,11 +197,11 @@ func MigrateWorkingCopy(ctx context.Context, target string) error {
 	if _, err := runSVN(ctx, "export", root, stage); err != nil {
 		return fmt.Errorf("export clean working copy: %w", err)
 	}
-	m, err := buildManifest(stage, info.URL, info.Revision)
-	if err != nil {
+	m := &Manifest{Version: 1, Repository: info.URL, Revision: info.Revision, LastSync: time.Now().UTC(), Inventory: "none"}
+	if err := saveManifest(stage, m); err != nil {
 		return err
 	}
-	if err := saveManifest(stage, m); err != nil {
+	if err := initLocalDB(stage, info.URL, info.Revision); err != nil {
 		return err
 	}
 

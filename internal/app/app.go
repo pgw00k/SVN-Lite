@@ -6,7 +6,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 )
@@ -50,11 +49,11 @@ func Checkout(ctx context.Context, repository string, revision int64, target str
 	if err := export(ctx, repository, revision, stage); err != nil {
 		return err
 	}
-	m, err := buildManifest(stage, repository, revision)
-	if err != nil {
+	m := &Manifest{Version: 1, Repository: repository, Revision: revision, LastSync: time.Now().UTC(), Inventory: "none"}
+	if err := saveManifest(stage, m); err != nil {
 		return err
 	}
-	if err := saveManifest(stage, m); err != nil {
+	if err := initLocalDB(stage, repository, revision); err != nil {
 		return err
 	}
 	if err := os.Rename(stage, abs); err != nil {
@@ -95,11 +94,11 @@ func Reset(ctx context.Context, repository string, revision int64, target string
 	if err := export(ctx, repository, revision, stage); err != nil {
 		return err
 	}
-	m, err := buildManifest(stage, repository, revision)
-	if err != nil {
+	m := &Manifest{Version: 1, Repository: repository, Revision: revision, LastSync: time.Now().UTC(), Inventory: "none"}
+	if err := saveManifest(stage, m); err != nil {
 		return err
 	}
-	if err := saveManifest(stage, m); err != nil {
+	if err := initLocalDB(stage, repository, revision); err != nil {
 		return err
 	}
 	backup := abs + ".svn-lite-old"
@@ -187,16 +186,21 @@ func Update(ctx context.Context, target string, requested int64) error {
 	if err != nil {
 		return err
 	}
-	newManifest, err := buildManifest(root, m.Repository, to)
-	if err != nil {
+	// Keep updates O(changed files), not O(total files). A full SHA-256
+	// inventory is opt-in because it is expensive for very large trees.
+	newManifest := &Manifest{
+		Version: 1, Repository: m.Repository, Revision: to,
+		LastSync: time.Now().UTC(), Inventory: "none",
+	}
+	if err := saveManifest(root, newManifest); err != nil {
 		if recoveryErr := recoverTransaction(root); recoveryErr != nil {
 			return fmt.Errorf("%v; recovery failed: %w", err, recoveryErr)
 		}
 		return err
 	}
-	if err := saveManifest(root, newManifest); err != nil {
+	if err := markInventoryNone(root, m.Repository, to); err != nil {
 		if recoveryErr := recoverTransaction(root); recoveryErr != nil {
-			return fmt.Errorf("%v; recovery failed: %w", err, recoveryErr)
+			return fmt.Errorf("invalidate file index: %v; recovery failed: %w", err, recoveryErr)
 		}
 		return err
 	}
@@ -252,7 +256,7 @@ func RemoteInfo(ctx context.Context, repository string) error {
 	return nil
 }
 
-func Verify(target string) error {
+func Verify(ctx context.Context, target string, workers int, progressEvery time.Duration) error {
 	root, err := filepath.Abs(target)
 	if err != nil {
 		return err
@@ -265,63 +269,7 @@ func Verify(target string) error {
 	if err := recoverTransaction(root); err != nil {
 		return err
 	}
-	m, err := loadManifest(root)
-	if err != nil {
-		return err
-	}
-	var problems []string
-	seen := make(map[string]bool, len(m.Files))
-	for rel, expected := range m.Files {
-		seen[rel] = true
-		path := filepath.Join(root, filepath.FromSlash(rel))
-		actual, err := hashFile(path)
-		if err != nil {
-			problems = append(problems, rel+": missing/unreadable")
-			continue
-		}
-		if actual != expected {
-			problems = append(problems, rel+": content mismatch")
-		}
-	}
-	err = filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if path == root {
-			return nil
-		}
-		rel, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			return relErr
-		}
-		base := filepath.Base(path)
-		if base == manifestName || base == manifestName+".tmp" || base == ".svn-lite.lock" || strings.HasPrefix(base, ".svn-lite-tmp-") {
-			if info.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			problems = append(problems, filepath.ToSlash(rel)+": unexpected symlink")
-			return nil
-		}
-		if info.Mode().IsRegular() && !seen[filepath.ToSlash(rel)] {
-			problems = append(problems, filepath.ToSlash(rel)+": unexpected file")
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if len(problems) > 0 {
-		sort.Strings(problems)
-		for _, p := range problems {
-			fmt.Println("MISMATCH:", p)
-		}
-		return fmt.Errorf("%d file(s) failed verification", len(problems))
-	}
-	fmt.Printf("Verification OK: %d files, revision %d\n", len(m.Files), m.Revision)
-	return nil
+	return verifyIndexed(ctx, root, workers, progressEvery)
 }
 
 func Changes(ctx context.Context, repository string, from, to int64) error {

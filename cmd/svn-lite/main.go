@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"svn-lite/internal/app"
 )
@@ -105,13 +106,24 @@ func run(ctx context.Context, args []string) error {
 			return fmt.Errorf("--url is required")
 		}
 		return app.RemoteInfo(ctx, *url)
-	case "verify":
-		fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-		target := fs.String("target", ".", "checkout directory")
+	case "index":
+		fs := flag.NewFlagSet("index", flag.ContinueOnError)
+		target := fs.String("target", ".", "managed directory")
+		workers := fs.Int("workers", 8, "parallel hash workers")
+		interval := fs.Duration("progress-every", 2*time.Second, "progress reporting interval")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		return app.Verify(*target)
+		return app.Index(ctx, *target, *workers, *interval)
+	case "verify":
+		fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+		target := fs.String("target", ".", "managed directory")
+		workers := fs.Int("workers", 8, "parallel hash workers")
+		interval := fs.Duration("progress-every", 2*time.Second, "progress reporting interval")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return app.Verify(ctx, *target, *workers, *interval)
 	case "changes":
 		fs := flag.NewFlagSet("changes", flag.ContinueOnError)
 		url := fs.String("url", "", "SVN repository URL")
@@ -149,6 +161,7 @@ func usage() {
 	fmt.Println(`SVN-Lite - SVN snapshot and incremental synchronizer
 
 Commands:
+  index       --target DIR [--workers 8] [--progress-every 2s] (explicit full scan + SHA-256)
   migrate-wc  --target DIR (auto-detect and convert a clean SVN working copy)
   adopt       --target DIR --url URL --revision N
   set-url     --target DIR --url URL

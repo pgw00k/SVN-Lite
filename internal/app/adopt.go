@@ -53,15 +53,21 @@ func Adopt(ctx context.Context, target, repository string, revision int64) error
 	if err := validateRepositoryURL(repository); err != nil {
 		return err
 	}
-	m, err := buildManifest(root, repository, revision)
-	if err != nil {
-		return err
+	// Metadata-only adoption: do not recursively walk or hash this tree.
+	// This is essential for million-file and multi-hundred-GB deployments.
+	m := &Manifest{
+		Version: 1, Repository: repository, Revision: revision,
+		LastSync: time.Now().UTC(), Inventory: "none",
 	}
+	fmt.Printf("Adopting directory in fast mode (no file scan): %s\\n", root)
 	if err := saveManifest(root, m); err != nil {
 		return err
 	}
-	fmt.Printf("Adopted existing directory: %s (declared revision %d)\n", root, revision)
-	fmt.Println("Important: the declared revision is an operator assertion; verify that the local files really match it before running update.")
+	if err := initLocalDB(root, repository, revision); err != nil {
+		return err
+	}
+	fmt.Printf("Adopt complete: revision %d. Existing files were not read or hashed.\\n", revision)
+	fmt.Println("The declared revision is an operator assertion; ensure the directory really matches it before running update.")
 	return nil
 }
 
@@ -92,8 +98,12 @@ func SetURL(ctx context.Context, target, repository string) error {
 		return nil
 	}
 	m.Repository = repository
+	m.Inventory = "none"
 	m.LastSync = time.Now().UTC()
 	if err := saveManifest(root, m); err != nil {
+		return err
+	}
+	if err := markInventoryNone(root, repository, m.Revision); err != nil {
 		return err
 	}
 	fmt.Printf("Repository URL changed:\n  old: %s\n  new: %s\n", old, repository)
@@ -123,8 +133,12 @@ func SetRevision(ctx context.Context, target string, revision int64) error {
 	}
 	old := m.Revision
 	m.Revision = revision
+	m.Inventory = "none"
 	m.LastSync = time.Now().UTC()
 	if err := saveManifest(root, m); err != nil {
+		return err
+	}
+	if err := markInventoryNone(root, m.Repository, revision); err != nil {
 		return err
 	}
 	fmt.Printf("Declared local revision: %d -> %d\n", old, revision)
