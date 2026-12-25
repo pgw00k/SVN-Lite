@@ -73,3 +73,73 @@ Build and tests:
 go test ./...
 go build ./cmd/svn-lite
 ```
+
+
+## V0.2.1: attach an existing local directory
+
+You can register an already-existing **plain exported directory** without downloading it:
+
+```powershell
+svn-lite adopt --target E:\ExistingProject --url https://svn.example.com/repos/project --revision 1350
+```
+
+This creates `.svn-lite.json` with a manifest of the current files. It does not create `.svn` and does not verify that the directory really matches revision 1350. The revision is an explicit operator assertion. Before relying on incremental updates, ensure the local files exactly match that revision.
+
+Change the remote URL while keeping the currently declared local revision:
+
+```powershell
+svn-lite set-url --target E:\ExistingProject --url https://svn.example.com/repos/project/trunk
+```
+
+This changes only the URL in the metadata. It does not download files or verify that the new URL has the same repository history/path lineage. Only use it when the new URL represents the same logical content and revision history.
+
+Explicitly declare a different base revision for the current local files:
+
+```powershell
+svn-lite set-revision --target E:\ExistingProject --revision 1350
+```
+
+This changes only metadata. It does not download or compare files. Use it only when you know the current directory corresponds exactly to that revision.
+
+Then update to HEAD:
+
+```powershell
+svn-lite update --target E:\ExistingProject
+```
+
+Or update to a chosen revision:
+
+```powershell
+svn-lite update --target E:\ExistingProject --revision 1400
+```
+
+### Existing SVN working copy
+
+V0.2.1 intentionally refuses `adopt` when the target contains `.svn`. To get a plain directory from a working copy, use `svn export` to a separate destination first, then adopt that exported directory. This prevents SVN metadata from remaining in the managed tree.
+
+### Important migration note
+
+If you change the URL to a different branch, repository, or unrelated path, the same numeric revision does not imply the same content lineage. In that situation, use `reset --url NEW_URL --revision N` instead of `set-url` followed by `update`.
+
+
+## V0.2.2: automatically detect and migrate an existing SVN working copy
+
+If you already have a normal SVN working copy, V0.2.2 can inspect it and convert it in place:
+
+```powershell
+svn-lite migrate-wc --target E:\OldSVNProject
+```
+
+The command automatically reads the working-copy root, repository URL, and base revision. It refuses migration unless:
+- The target is the working-copy root (not a nested subdirectory).
+- The working copy is at one uniform revision.
+- Paths are not switched to a different URL.
+- `svn status --xml --no-ignore` reports no local modifications, conflicts, unversioned files, or ignored files.
+
+It exports from the local working copy into a sibling staging directory (so it does not re-download the whole project from the server), builds the manifest, then swaps the original working copy with the exported directory. The original is temporarily kept as `<target>.svn-lite-wc-backup` during the swap and removed after successful installation.
+
+**Destructive conversion:** after success, the target is no longer an SVN working copy and `.svn` metadata is gone. Future operations must use SVN-Lite. Back up important working copies before migration.
+
+If the working copy is dirty, first inspect it with `svn status`, then commit or revert changes and remove unversioned/ignored files. If you only want to create an SVN-Lite snapshot while keeping the original working copy, use `svn export E:\OldSVNProject E:\OldSVNProject-export` and then `svn-lite adopt` on the export with the detected URL/revision.
+
+The migration checks uniform base revisions and rejects switched/external URLs. Repositories using complex `svn:externals` should be tested separately; this version does not promise recursive external management.

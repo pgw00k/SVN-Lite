@@ -39,6 +39,47 @@ func run(ctx context.Context, args []string) error {
 			return fmt.Errorf("--url is required")
 		}
 		return app.Checkout(ctx, *url, *rev, *target)
+	case "migrate-wc":
+		fs := flag.NewFlagSet("migrate-wc", flag.ContinueOnError)
+		target := fs.String("target", ".", "existing SVN working-copy root")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return app.MigrateWorkingCopy(ctx, *target)
+	case "adopt":
+		fs := flag.NewFlagSet("adopt", flag.ContinueOnError)
+		target := fs.String("target", ".", "existing local directory")
+		url := fs.String("url", "", "SVN repository URL represented by this directory")
+		rev := fs.Int64("revision", -1, "revision represented by this directory")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *url == "" || *rev < 0 {
+			return fmt.Errorf("--url and --revision are required")
+		}
+		return app.Adopt(ctx, *target, *url, *rev)
+	case "set-url":
+		fs := flag.NewFlagSet("set-url", flag.ContinueOnError)
+		target := fs.String("target", ".", "managed directory")
+		url := fs.String("url", "", "new SVN repository URL")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *url == "" {
+			return fmt.Errorf("--url is required")
+		}
+		return app.SetURL(ctx, *target, *url)
+	case "set-revision":
+		fs := flag.NewFlagSet("set-revision", flag.ContinueOnError)
+		target := fs.String("target", ".", "managed directory")
+		rev := fs.Int64("revision", -1, "revision to declare as current")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *rev < 0 {
+			return fmt.Errorf("--revision is required")
+		}
+		return app.SetRevision(ctx, *target, *rev)
 	case "update":
 		fs := flag.NewFlagSet("update", flag.ContinueOnError)
 		target := fs.String("target", ".", "checkout directory")
@@ -108,6 +149,10 @@ func usage() {
 	fmt.Println(`SVN-Lite - SVN snapshot and incremental synchronizer
 
 Commands:
+  migrate-wc  --target DIR (auto-detect and convert a clean SVN working copy)
+  adopt       --target DIR --url URL --revision N
+  set-url     --target DIR --url URL
+  set-revision --target DIR --revision N
   checkout    --url URL [--revision N] [--target DIR]
   update      [--target DIR] [--revision N]
   info        [--target DIR]
