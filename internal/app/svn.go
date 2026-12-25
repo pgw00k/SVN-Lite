@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 )
 
 type Client struct{ URL string }
@@ -34,6 +37,26 @@ type infoXML struct {
 }
 
 func remoteRevision(ctx context.Context, repository string) (int64, error) {
+	return remoteRevisionProgress(ctx, repository, nil)
+}
+
+func remoteRevisionProgress(ctx context.Context, repository string, heartbeat func()) (int64, error) {
+	if heartbeat != nil {
+		done := make(chan struct{})
+		go func() {
+			t := time.NewTicker(5 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-t.C:
+					heartbeat()
+				}
+			}
+		}()
+		defer close(done)
+	}
 	out, err := runSVN(ctx, "info", "--xml", "-r", "HEAD", repository+"@HEAD")
 	if err != nil {
 		return 0, err
@@ -66,49 +89,136 @@ type Change struct {
 }
 
 func getChanges(ctx context.Context, repository string, from, to int64) ([]Change, error) {
+	return getChangesProgress(ctx, repository, from, to, nil)
+}
+
+func getChangesProgress(ctx context.Context, repository string, from, to int64, progress func(int64)) ([]Change, error) {
+	var changes []Change
+	_, err := streamChangesProgress(ctx, repository, from, to, progress, func(ch Change) error {
+		changes = append(changes, ch)
+		return nil
+	})
+	return changes, err
+}
+
+// streamChangesProgress parses svn diff XML incrementally and sends each path
+// to the caller. It never retains the complete change list in memory.
+func streamChangesProgress(ctx context.Context, repository string, from, to int64, progress func(int64), consume func(Change) error) (int64, error) {
 	if to < from {
-		return nil, fmt.Errorf("target revision %d is older than local revision %d; use reset", to, from)
+		return 0, fmt.Errorf("target revision %d is older than local revision %d; use reset", to, from)
 	}
-	out, err := runSVN(ctx, "diff", "--summarize", "--xml", "-r", fmt.Sprintf("%d:%d", from, to), repository)
+	args := []string{"--non-interactive", "diff", "--summarize", "--xml", "-r", fmt.Sprintf("%d:%d", from, to), repository}
+	cmd := exec.CommandContext(ctx, "svn", args...)
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	var d diffXML
-	if err := xml.Unmarshal(out, &d); err != nil {
-		return nil, err
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return 0, err
 	}
+	var parsed atomic.Int64
+	done := make(chan struct{})
+	if progress != nil {
+		go func() {
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ticker.C:
+					progress(parsed.Load())
+				}
+			}
+		}()
+	}
+	closeDone := func() { close(done) }
 	base, err := url.Parse(repository)
 	if err != nil {
-		return nil, err
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		closeDone()
+		return 0, err
 	}
-	var changes []Change
-	for _, p := range d.Paths.Entries {
-		u, err := url.Parse(strings.TrimSpace(p.Path))
+	decoder := xml.NewDecoder(stdout)
+	for {
+		token, tokenErr := decoder.Token()
+		if tokenErr == io.EOF {
+			break
+		}
+		if tokenErr != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			closeDone()
+			return parsed.Load(), fmt.Errorf("parse svn diff XML after %d paths: %w", parsed.Load(), tokenErr)
+		}
+		start, ok := token.(xml.StartElement)
+		if !ok || start.Name.Local != "path" {
+			continue
+		}
+		var entry struct {
+			Path string `xml:",chardata"`
+			Item string `xml:"item,attr"`
+			Kind string `xml:"kind,attr"`
+		}
+		if err := decoder.DecodeElement(&entry, &start); err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			closeDone()
+			return parsed.Load(), err
+		}
+		u, err := url.Parse(strings.TrimSpace(entry.Path))
 		if err != nil {
-			return nil, fmt.Errorf("invalid changed URL %q: %w", p.Path, err)
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			closeDone()
+			return parsed.Load(), err
 		}
 		if u.Scheme != base.Scheme || u.Host != base.Host {
-			return nil, fmt.Errorf("changed path is outside repository URL: %s", p.Path)
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			closeDone()
+			return parsed.Load(), fmt.Errorf("changed path outside repository URL: %s", entry.Path)
 		}
 		basePath := strings.TrimSuffix(base.EscapedPath(), "/")
 		changedPath := u.EscapedPath()
-		if changedPath == basePath {
-			return nil, fmt.Errorf("repository root itself changed; use reset")
+		if changedPath == basePath || !strings.HasPrefix(changedPath, basePath+"/") {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			closeDone()
+			return parsed.Load(), fmt.Errorf("changed path outside repository root: %s", entry.Path)
 		}
-		if !strings.HasPrefix(changedPath, basePath+"/") {
-			return nil, fmt.Errorf("changed path is outside repository root: %s", p.Path)
-		}
-		relEscaped := strings.TrimPrefix(changedPath, basePath+"/")
-		rel, err := url.PathUnescape(relEscaped)
+		rel, err := url.PathUnescape(strings.TrimPrefix(changedPath, basePath+"/"))
 		if err != nil {
-			return nil, err
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			closeDone()
+			return parsed.Load(), err
 		}
 		if err := validateRel(rel); err != nil {
-			return nil, err
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			closeDone()
+			return parsed.Load(), err
 		}
-		changes = append(changes, Change{Rel: rel, Item: p.Item, Kind: p.Kind})
+		if err := consume(Change{Rel: rel, Item: entry.Item, Kind: entry.Kind}); err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			closeDone()
+			return parsed.Load(), fmt.Errorf("store changed path %s: %w", rel, err)
+		}
+		parsed.Add(1)
 	}
-	return changes, nil
+	closeDone()
+	if err := cmd.Wait(); err != nil {
+		return parsed.Load(), fmt.Errorf("svn diff --summarize failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	if progress != nil {
+		progress(parsed.Load())
+	}
+	return parsed.Load(), nil
 }
 
 func validateRel(rel string) error {
@@ -124,12 +234,21 @@ func validateRel(rel string) error {
 }
 
 func export(ctx context.Context, repository string, revision int64, target string) error {
-	// SVN export expects a destination that does not already exist.
+	// SVN export expects a destination that does not already exist. Discard
+	// stdout: svn export prints one line per file, which could otherwise create
+	// a huge in-memory buffer when exporting a large added directory.
 	if err := os.RemoveAll(target); err != nil {
 		return err
 	}
-	_, err := runSVN(ctx, "export", "-r", strconv.FormatInt(revision, 10), repository, target)
-	return err
+	args := []string{"--non-interactive", "export", "-r", strconv.FormatInt(revision, 10), repository, target}
+	cmd := exec.CommandContext(ctx, "svn", args...)
+	cmd.Stdout = io.Discard
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("svn export %s failed: %w: %s", repository, err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 func catTo(ctx context.Context, repository string, revision int64, target string) error {

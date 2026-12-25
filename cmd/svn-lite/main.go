@@ -85,10 +85,18 @@ func run(ctx context.Context, args []string) error {
 		fs := flag.NewFlagSet("update", flag.ContinueOnError)
 		target := fs.String("target", ".", "checkout directory")
 		rev := fs.Int64("revision", -1, "target revision (default: HEAD)")
+		verbose := fs.Bool("verbose", false, "show detailed update progress")
+		debug := fs.Bool("debug", false, "enable diagnostic progress output")
+		workers := fs.Int("workers", 4, "parallel workers for per-file fallback mode")
+		interval := fs.Duration("progress-every", 5*time.Second, "progress reporting interval")
+		downloadMode := fs.String("download-mode", "batch", "download mode: batch or per-file")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		return app.Update(ctx, *target, *rev)
+		return app.UpdateWithOptions(ctx, *target, *rev, app.UpdateOptions{
+			Verbose: *verbose || *debug, Workers: *workers,
+			ProgressEvery: *interval, DownloadMode: *downloadMode,
+		})
 	case "info":
 		fs := flag.NewFlagSet("info", flag.ContinueOnError)
 		target := fs.String("target", ".", "checkout directory")
@@ -167,7 +175,7 @@ Commands:
   set-url     --target DIR --url URL
   set-revision --target DIR --revision N
   checkout    --url URL [--revision N] [--target DIR]
-  update      [--target DIR] [--revision N]
+  update      [--target DIR] [--revision N] [--download-mode batch|per-file] [--debug] [--download-mode batch|per-file] [--debug] [--debug] [--progress-every 5s] [--workers 8] [--verbose] [--debug] [--workers N] [--progress-every 5s]
   info        [--target DIR]
   remote-info --url URL
   verify      [--target DIR]

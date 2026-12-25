@@ -120,33 +120,46 @@ func Reset(ctx context.Context, repository string, revision int64, target string
 }
 
 func Update(ctx context.Context, target string, requested int64) error {
+	return UpdateWithOptions(ctx, target, requested, UpdateOptions{})
+}
+
+func UpdateWithOptions(ctx context.Context, target string, requested int64, opts UpdateOptions) error {
+	report := newProgressReporter(opts)
+	report.log("update started: target=%s", target)
 	root, err := filepath.Abs(target)
 	if err != nil {
 		return err
 	}
+	report.log("loading local manifest")
 	m, err := loadManifest(root)
 	if err != nil {
 		return err
 	}
+	report.log("local state: revision=%d inventory=%s", m.Revision, m.Inventory)
 	to := requested
 	if to < 0 {
-		to, err = remoteRevision(ctx, m.Repository)
+		report.log("querying remote HEAD: %s", m.Repository)
+		to, err = remoteRevisionProgress(ctx, m.Repository, func() { report.log("remote HEAD query still running") })
 		if err != nil {
 			return err
 		}
 	}
 	if to == m.Revision {
+		report.log("already up to date at revision %d", to)
 		fmt.Printf("Already at revision %d\n", to)
 		return nil
 	}
 	if to < m.Revision {
 		return fmt.Errorf("target revision %d is older than local revision %d; use reset", to, m.Revision)
 	}
+	report.log("acquiring local update lock")
 	unlock, err := acquireLock(root)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	report.log("local update lock acquired")
+	report.log("checking for interrupted transaction recovery")
 	if err := recoverTransaction(root); err != nil {
 		return err
 	}
@@ -162,10 +175,7 @@ func Update(ctx context.Context, target string, requested int64) error {
 		fmt.Printf("Already at revision %d\n", to)
 		return nil
 	}
-	changes, err := getChanges(ctx, m.Repository, m.Revision, to)
-	if err != nil {
-		return err
-	}
+	report.log("creating SQLite-backed change queue for r%d:r%d", m.Revision, to)
 	stage, err := os.MkdirTemp(root, ".svn-lite-tmp-*")
 	if err != nil {
 		return err
@@ -178,19 +188,61 @@ func Update(ctx context.Context, target string, requested int64) error {
 	if err := os.WriteFile(filepath.Join(stage, "old-manifest.json"), oldManifest, 0600); err != nil {
 		return err
 	}
-	ops, err := downloadChanges(ctx, m.Repository, to, stage, changes)
+	if err := initLocalDB(stage, m.Repository, to); err != nil {
+		return err
+	}
+	report.log("streaming SVN diff into SQLite (no in-memory changed-path slice)")
+	rawCount, err := prepareChangeDB(ctx, m.Repository, m.Revision, to, stage, report)
 	if err != nil {
 		return err
 	}
-	rollback, err := applyWithRollback(root, stage, ops)
+	countDone := make(chan struct{})
+	report.heartbeat("counting effective changed paths in SQLite", countDone)
+	effectiveCount, err := effectiveChangeCount(stage)
+	close(countDone)
 	if err != nil {
 		return err
+	}
+	report.log("change detection complete: %d raw paths, %d effective paths", rawCount, effectiveCount)
+	if effectiveCount > 0 {
+		report.log("download plan: %d effective paths; worker count=%d", effectiveCount, opts.Workers)
+		mode := opts.DownloadMode
+		if mode == "" {
+			mode = "batch"
+		}
+		report.log("downloading changed content: mode=%s", mode)
+		switch mode {
+		case "batch":
+			if err := downloadChangesBatchWC(ctx, m.Repository, to, stage, report); err != nil {
+				return err
+			}
+		case "per-file":
+			if err := downloadChangesFromDB(ctx, m.Repository, to, stage, opts.Workers, report); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unsupported download mode %q (use batch or per-file)", mode)
+		}
+		report.log("download complete; applying changes in batches of %d", updateBatchSize)
+		if err := applyChangesFromDB(root, stage, report); err != nil {
+			if recoveryErr := recoverTransaction(root); recoveryErr != nil {
+				return fmt.Errorf("apply failed: %v; recovery failed: %w", err, recoveryErr)
+			}
+			return err
+		}
+	} else {
+		report.log("no file changes in requested revision range")
 	}
 	// Keep updates O(changed files), not O(total files). A full SHA-256
 	// inventory is opt-in because it is expensive for very large trees.
+	report.log("filesystem changes applied; updating revision metadata")
+	nextInventory := m.Inventory
+	if effectiveCount > 0 {
+		nextInventory = "none"
+	}
 	newManifest := &Manifest{
 		Version: 1, Repository: m.Repository, Revision: to,
-		LastSync: time.Now().UTC(), Inventory: "none",
+		LastSync: time.Now().UTC(), Inventory: nextInventory,
 	}
 	if err := saveManifest(root, newManifest); err != nil {
 		if recoveryErr := recoverTransaction(root); recoveryErr != nil {
@@ -198,21 +250,31 @@ func Update(ctx context.Context, target string, requested int64) error {
 		}
 		return err
 	}
-	if err := markInventoryNone(root, m.Repository, to); err != nil {
-		if recoveryErr := recoverTransaction(root); recoveryErr != nil {
-			return fmt.Errorf("invalidate file index: %v; recovery failed: %w", err, recoveryErr)
+	if effectiveCount > 0 {
+		if err := markInventoryNone(root, m.Repository, to); err != nil {
+			if recoveryErr := recoverTransaction(root); recoveryErr != nil {
+				return fmt.Errorf("invalidate file index: %v; recovery failed: %w", err, recoveryErr)
+			}
+			return err
 		}
-		return err
-	}
-	if err := clearJournal(root); err != nil {
-		if recoveryErr := recoverTransaction(root); recoveryErr != nil {
-			return fmt.Errorf("clear transaction journal: %v; recovery failed: %w", err, recoveryErr)
+	} else {
+		if err := setDBMetadata(root, "revision", fmt.Sprint(to)); err != nil {
+			return err
 		}
-		return err
+		if err := setDBMetadata(root, "updated_at", time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
 	}
-	_ = rollback // backups are discarded when stage is removed after commit
-
-	fmt.Printf("Updated revision %d -> %d (%d changed paths)\n", m.Revision, to, len(changes))
+	if effectiveCount > 0 {
+		if err := clearJournal(root); err != nil {
+			if recoveryErr := recoverTransaction(root); recoveryErr != nil {
+				return fmt.Errorf("clear transaction journal: %v; recovery failed: %w", err, recoveryErr)
+			}
+			return err
+		}
+	}
+	report.log("update committed successfully")
+	fmt.Printf("Updated revision %d -> %d (%d changed paths)\n", m.Revision, to, rawCount)
 	return nil
 }
 

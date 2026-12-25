@@ -262,3 +262,158 @@ go mod tidy -v
 ```
 
 Do not remove the SQLite dependency: `.svn-lite.db` requires a functioning SQLite driver.
+
+
+## V0.3.2: update progress and diagnostics
+
+`update` now accepts explicit progress options:
+
+```powershell
+svn-lite.exe update --target E:\MyProject --verbose --progress-every 5s --workers 8
+```
+
+- `--verbose` prints phase transitions and periodic progress.
+- `--debug` is an alias for verbose diagnostic progress output (no separate debug build is required).
+- `--progress-every` controls heartbeat interval, e.g. `2s`, `5s`, `30s`.
+- `--workers` controls concurrent file downloads.
+
+The output identifies manifest loading, remote HEAD lookup, SVN diff/change detection, parsed changed-path count, downloads, filesystem transaction application, and metadata commit. SVN diff XML is parsed as a stream, so the complete XML response is no longer buffered and unmarshaled as one giant document. The resulting changed-path list is still held in memory; for extraordinarily large change sets a future version should spool it into SQLite.
+
+Example:
+
+```text
+[0s] update started: target=E:\MyProject
+[0s] loading local manifest
+[0s] local state: revision=1500 inventory=none
+[0s] querying remote HEAD: https://svn.example.com/project
+[2s] querying SVN changes: r1500:r1850 (this can take time on large ranges)
+[7s] SVN diff parsed 1200 changed paths so far
+[12s] SVN diff parsed 5400 changed paths so far
+[13s] SVN change detection complete: 5500 raw paths
+[13s] download phase starting
+[18s] download progress: 100/5200 files completed
+[23s] download progress: 300/5200 files completed
+[...]
+[... ] apply progress: 100/...
+[... ] update committed successfully
+```
+
+
+### Diagnose a seemingly stalled update
+
+Use verbose mode and a short heartbeat interval:
+
+```powershell
+svn-lite.exe update --target E:\MyProject --verbose --progress-every 3s --workers 4
+```
+
+`--debug` is an alias for `--verbose`. The command prints elapsed time and phase-specific heartbeats. During the SVN diff phase, it reports how many changed paths have been parsed. During download it reports completed file count. During transaction preparation/application it reports path counts.
+
+If output remains at `querying remote HEAD`, the delay is in the SVN `info` request/network/authentication. If it remains at `querying SVN changes`, SVN is still producing the summarize XML or parsing a large change set. If it remains at `preparing download plan`, the local program is collapsing/building the work queue. If it remains at `download progress`, check SVN server throughput and the selected worker count.
+
+## V0.3.2 release note
+
+This release adds runtime diagnostics to `update`; it does not change the SQLite driver version. No debug-only rebuild is required. Use `--debug` or `--verbose` at runtime.
+
+Recommended diagnostic command for a large repository:
+
+```powershell
+svn-lite.exe update --target E:\MyProject --debug --progress-every 3s --workers 4
+```
+
+The progress display is phase-oriented. It does not claim an exact percentage when SVN itself has not exposed a total count yet. The SVN summarize XML is streamed and periodic parsed-path counts are shown while the command is running.
+
+
+## V0.3.3: SQLite-backed streaming update pipeline
+
+For repositories where large updates are normal, the update pipeline now:
+
+1. Streams each `<path>` entry from `svn diff --summarize --xml` directly into a staging SQLite `pending_changes` table.
+2. Keeps only a bounded worker queue in memory while downloading changed files.
+3. Collapses child entries covered by added/replaced/deleted directories in SQL.
+4. Applies changes in batches of 500 paths, using keyset pagination instead of loading the complete operation list.
+5. Writes rollback intent rows to a SQLite `txn_entries` table before each batch is applied. A small JSON header points recovery to the staging database.
+
+This avoids building million-element Go slices and million-entry JSON transaction journals. The temporary staging directory (including its SQLite database, downloaded files and backups) can still become large; it is removed after commit or recovery. Ensure sufficient free disk space for changed file contents and backups.
+
+Use `update --debug --progress-every 5s --workers 4` to observe diff parsing, queued paths, download counts and apply counts. The SVN diff heartbeat also reports that the subprocess is still running when it has not emitted a path yet.
+
+
+## V0.3.3 implementation details
+
+The update path is SQLite-backed end to end for large change sets. It does not build a `[]Change` or `[]applyOp` for normal `update`; the legacy slice-based helper remains only for older internal paths/tests. The stage SQLite DB holds `pending_changes` and `txn_entries`. The in-memory download queue is bounded to a small multiple of worker count, and apply uses 500-row keyset pages.
+
+If a process is interrupted after filesystem application starts, `.svn-lite-active-txn.json` with journal version 2 points to the staging directory. Recovery streams the SQLite rollback entries in reverse order and restores the prior manifest. Keep the `.svn-lite-tmp-*` staging directory until recovery has completed; do not manually delete it while a transaction journal exists.
+
+
+### Progress phases
+
+With `--debug`, the update emits heartbeat messages even when SVN has not yet produced the first XML path. Once paths begin arriving, it reports parsed/stored path counts. SQLite then calculates effective operations (directory changes subsume their descendants), downloads through a bounded worker queue, and applies filesystem changes in 500-path batches. The SQL partial index `idx_pending_directory_ops` is used to accelerate directory-descendant collapsing for large change sets.
+
+
+### Suggested settings for very large, frequently updated repositories
+
+Start conservatively to avoid saturating the SVN server or local storage:
+
+```powershell
+svn-lite.exe update --target E:\MyProject --debug --progress-every 5s --workers 4
+```
+
+After observing server load and local disk latency, increase `--workers` gradually (for example 8 or 12). The worker queue is bounded; changed paths and transaction records are stored in the staging SQLite database rather than giant in-memory slices.
+
+
+If SVN-Lite is forcibly terminated during diff generation or download (before the filesystem transaction begins), no target files have been modified, but an abandoned `.svn-lite-tmp-*` staging directory may remain. It can be removed manually after confirming no SVN-Lite process is running and no `.svn-lite-active-txn.json` journal refers to it. The tool deliberately avoids enumerating the project root automatically, because a project may have millions of entries directly under that directory.
+
+
+## V0.3.4: batched SVN client updates (default)
+
+The default update download mode now uses a **sparse temporary SVN working copy** instead of starting one `svn cat` process per file:
+
+1. Create one temporary working copy at the requested revision with `--depth empty`.
+2. Stream changed paths from SQLite in bounded batches (maximum 250 paths and approximately 24 KB of path arguments per invocation).
+3. Run one `svn update --parents --depth infinity -r REV path...` per batch. SVN can reuse a single client process/session for many paths and apply its native delta transfer.
+4. Copy the updated entries into the staging area, then use the existing SQLite-backed transactional apply process.
+
+This mode is intended for update runs where many files change. It reduces process startup and repeated client initialization substantially; actual network protocol efficiency still depends on the SVN server and repository access method.
+
+Usage:
+
+```powershell
+svn-lite.exe update --target E:\MyProject --download-mode batch --debug --progress-every 5s
+```
+
+The previous per-file `svn cat` implementation remains available as a fallback:
+
+```powershell
+svn-lite.exe update --target E:\MyProject --download-mode per-file --workers 4 --debug
+```
+
+Batch mode uses a temporary `.svn` working copy only inside `.svn-lite-tmp-*`; it is removed after a successful update. It is not placed in the managed project tree. If interrupted, SVN-Lite's transaction recovery restores the target files; stale staging directories may be removed only after confirming no SVN-Lite process is running and no active transaction journal refers to them.
+
+Batch mode currently rejects SVN symlink/special filesystem entries when copying staged content. Repositories relying on `svn:special`, `svn:externals`, switched subtrees, or unusual file properties should be tested before production use.
+
+
+## V0.3.5: single-process batched SVN update
+
+The default `batch` download mode now creates one sparse temporary working copy and writes the changed relative paths to a UTF-8 `svn-targets.txt` file. It invokes one `svn update --targets` command for the entire update, rather than one `svn cat` per file or a process per small batch. SVN updates the sparse working copy using its native client protocol and file deltas. SVN-Lite then streams the SQLite change list again and copies updated files/directories into the transaction staging area.
+
+Example:
+
+```powershell
+svn-lite.exe update --target E:\MyProject --download-mode batch --debug --progress-every 5s
+```
+
+The update log reports sparse checkout, targets-file generation, SVN update heartbeat/output lines, staging progress, and transactional apply progress. `--workers` only applies to `--download-mode per-file`; batch mode is driven by one SVN process.
+
+Fallback mode remains available:
+
+```powershell
+svn-lite.exe update --target E:\MyProject --download-mode per-file --workers 4 --debug
+```
+
+Batch mode passes changed targets through SVN's `--targets` option, avoiding Windows command-line length limits and per-file process startup. It intentionally uses `--ignore-externals`; external working copies are not synchronized. It rejects path names containing newline characters because those cannot be represented safely in a line-oriented targets file. Symlink/special entries are not supported by the current staging copier.
+
+
+### V0.3.5 staging I/O optimization
+
+After the single batched `svn update` finishes, SVN-Lite moves updated entries from the sparse working copy into the transaction download area using same-filesystem renames. It does not copy file bytes a second time. This reduces local disk I/O and temporary disk-space pressure for large updates.

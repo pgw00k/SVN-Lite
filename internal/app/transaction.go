@@ -34,13 +34,20 @@ type transactionJournal struct {
 // applyWithRollback writes a durable intent journal before changing the target.
 // The old manifest is copied into stage by Update before this function is called.
 func applyWithRollback(root, stage string, ops []applyOp) (func() error, error) {
+	return applyWithRollbackProgress(root, stage, ops, nil)
+}
+
+func applyWithRollbackProgress(root, stage string, ops []applyOp, report *progressReporter) (func() error, error) {
 	backupRoot := filepath.Join(stage, "backup")
 	if err := os.MkdirAll(backupRoot, 0755); err != nil {
 		return nil, err
 	}
 	journal := transactionJournal{Version: 1, Stage: filepath.Base(stage)}
 	entries := make([]rollbackEntry, 0, len(ops))
-	for _, op := range ops {
+	if report != nil {
+		report.log("transaction preflight: validating %d paths", len(ops))
+	}
+	for i, op := range ops {
 		rel := filepath.FromSlash(op.change.Rel)
 		if rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 			return nil, fmt.Errorf("unsafe path %q", op.change.Rel)
@@ -57,6 +64,12 @@ func applyWithRollback(root, stage string, ops []applyOp) (func() error, error) 
 		}
 		entries = append(entries, entry)
 		journal.Entries = append(journal.Entries, journalEntry{Rel: op.change.Rel, Existed: entry.existed})
+		if report != nil && (i+1)%5000 == 0 {
+			report.log("transaction preflight: %d/%d paths checked", i+1, len(ops))
+		}
+	}
+	if report != nil {
+		report.log("writing transaction journal for %d paths", len(journal.Entries))
 	}
 	if err := writeJournal(root, journal); err != nil {
 		return nil, err
@@ -98,6 +111,9 @@ func applyWithRollback(root, stage string, ops []applyOp) (func() error, error) 
 		return cause
 	}
 
+	if report != nil {
+		report.log("apply phase started: %d filesystem operations", len(ops))
+	}
 	for i, op := range ops {
 		e := entries[i]
 		if err := os.MkdirAll(filepath.Dir(e.path), 0755); err != nil {
@@ -116,6 +132,12 @@ func applyWithRollback(root, stage string, ops []applyOp) (func() error, error) 
 				return nil, fail(err)
 			}
 		}
+		if report != nil && ((i+1)%100 == 0 || i+1 == len(ops)) {
+			report.log("apply progress: %d/%d paths applied", i+1, len(ops))
+		}
+	}
+	if report != nil {
+		report.log("apply phase complete")
 	}
 	return rollback, nil
 }
@@ -154,10 +176,13 @@ func recoverTransaction(root string) error {
 	if err := json.Unmarshal(data, &j); err != nil {
 		return fmt.Errorf("read transaction journal: %w", err)
 	}
-	if j.Version != 1 || !strings.HasPrefix(j.Stage, ".svn-lite-tmp-") || filepath.Base(j.Stage) != j.Stage {
+	if (j.Version != 1 && j.Version != 2) || !strings.HasPrefix(j.Stage, ".svn-lite-tmp-") || filepath.Base(j.Stage) != j.Stage {
 		return fmt.Errorf("invalid SVN-Lite transaction journal; refusing automatic recovery")
 	}
 	stage := filepath.Join(root, j.Stage)
+	if j.Version == 2 {
+		return recoverSQLiteTransaction(root, j, stage)
+	}
 	for i := len(j.Entries) - 1; i >= 0; i-- {
 		e := j.Entries[i]
 		if err := validateRel(e.Rel); err != nil {

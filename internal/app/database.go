@@ -38,6 +38,19 @@ CREATE TABLE IF NOT EXISTS files (
   mode INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_files_size ON files(size);
+CREATE TABLE IF NOT EXISTS pending_changes (
+  path TEXT PRIMARY KEY,
+  item TEXT NOT NULL,
+  kind TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS txn_entries (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  path TEXT NOT NULL,
+  existed INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_path ON pending_changes(path);
+CREATE INDEX IF NOT EXISTS idx_pending_directory_ops ON pending_changes(path)
+  WHERE kind='dir' AND item IN ('added','replaced','deleted');
 `)
 	if err != nil {
 		db.Close()
@@ -83,9 +96,9 @@ func markInventoryNone(root, repository string, revision int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM files`); err != nil {
-		return err
-	}
+	// Keep old rows as stale diagnostics/cache; inventory=none prevents verify
+	// from treating them as authoritative. Retaining them also makes rollback
+	// safe if a crash occurs between manifest commit and transaction cleanup.
 	values := map[string]string{"repository": repository, "revision": fmt.Sprint(revision), "inventory": "none", "updated_at": time.Now().UTC().Format(time.RFC3339Nano)}
 	for k, v := range values {
 		if _, err := tx.Exec(`INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
