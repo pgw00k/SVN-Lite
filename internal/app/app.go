@@ -1,3 +1,4 @@
+// 组织快照管理流程，按已固定的版本生成变更清单、分批应用并提交最终版本。
 package app
 
 import (
@@ -120,24 +121,87 @@ func Reset(ctx context.Context, repository string, revision int64, target string
 }
 
 func Update(ctx context.Context, target string, requested int64) error {
-	return UpdateWithOptions(ctx, target, requested, UpdateOptions{})
+	return UpdateWithOptions(ctx, target, requested, UpdateOptions{DiffRetries: 10, FileRetries: 2})
 }
 
 func UpdateWithOptions(ctx context.Context, target string, requested int64, opts UpdateOptions) error {
+	if opts.BatchSize == 0 {
+		opts.BatchSize = MaxUpdateBatchSize
+	}
+	if opts.BatchSize < 1 || opts.BatchSize > MaxUpdateBatchSize {
+		return fmt.Errorf("--batch-size must be between 1 and %d", MaxUpdateBatchSize)
+	}
+	if opts.DiffOnly && opts.Prefetch {
+		return fmt.Errorf("--diff-only cannot be combined with --prefetch")
+	}
 	report := newProgressReporter(opts)
 	report.log("update started: target=%s", target)
 	root, err := filepath.Abs(target)
 	if err != nil {
 		return err
 	}
-	report.log("loading local manifest")
+	unlock, err := acquireLock(root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	// 只生成清单时不能触发可能改写工作目录文件的事务恢复。
+	if opts.DiffOnly {
+		if _, err := os.Lstat(filepath.Join(root, transactionName)); err == nil {
+			return fmt.Errorf("interrupted apply transaction requires update without --diff-only")
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	} else if err := recoverTransaction(root); err != nil {
+		return err
+	}
 	m, err := loadManifest(root)
 	if err != nil {
 		return err
 	}
 	report.log("local state: revision=%d inventory=%s", m.Revision, m.Inventory)
+
+	activeStage, activeFrom, activeTo, hasActive, err := getActiveSession(root)
+	if err != nil {
+		return err
+	}
+	// Crash window: files and manifest were committed and the journal cleared,
+	// but active-session metadata was not yet cleared.
+	if hasActive && activeTo == m.Revision && activeFrom < activeTo {
+		report.log("finishing cleanup of an already committed r%d:r%d session", activeFrom, activeTo)
+		if filepath.Base(activeStage) != activeStage || !strings.HasPrefix(activeStage, ".svn-lite-tmp-") {
+			return fmt.Errorf("invalid completed session stage %q", activeStage)
+		}
+		if m.Inventory == "none" {
+			if err := markInventoryNone(root, m.Repository, m.Revision); err != nil {
+				return err
+			}
+		} else {
+			if err := setDBMetadata(root, "repository", m.Repository); err != nil {
+				return err
+			}
+			if err := setDBMetadata(root, "revision", fmt.Sprint(m.Revision)); err != nil {
+				return err
+			}
+		}
+		if err := clearActiveSession(root); err != nil {
+			return err
+		}
+		_ = os.RemoveAll(filepath.Join(root, activeStage))
+		hasActive = false
+	}
 	to := requested
-	if to < 0 {
+	if hasActive {
+		if activeFrom != m.Revision {
+			return fmt.Errorf("unfinished update session starts at r%d but local manifest is r%d", activeFrom, m.Revision)
+		}
+		if requested < 0 {
+			to = activeTo
+			report.log("resuming saved update target r%d", to)
+		} else if requested != activeTo {
+			return fmt.Errorf("unfinished update session targets r%d; resume with --revision %d or run discard-session", activeTo, activeTo)
+		}
+	} else if to < 0 {
 		report.log("querying remote HEAD: %s", m.Repository)
 		to, err = remoteRevisionProgress(ctx, m.Repository, func() { report.log("remote HEAD query still running") })
 		if err != nil {
@@ -145,105 +209,88 @@ func UpdateWithOptions(ctx context.Context, target string, requested int64, opts
 		}
 	}
 	if to == m.Revision {
-		report.log("already up to date at revision %d", to)
 		fmt.Printf("Already at revision %d\n", to)
 		return nil
 	}
 	if to < m.Revision {
 		return fmt.Errorf("target revision %d is older than local revision %d; use reset", to, m.Revision)
 	}
-	report.log("acquiring local update lock")
-	unlock, err := acquireLock(root)
+
+	var stage string
+	if hasActive {
+		if filepath.Base(activeStage) != activeStage || !strings.HasPrefix(activeStage, ".svn-lite-tmp-") {
+			return fmt.Errorf("invalid active update stage %q", activeStage)
+		}
+		stage = filepath.Join(root, activeStage)
+		if _, err := os.Stat(stage); err != nil {
+			return fmt.Errorf("active update staging directory missing: %w", err)
+		}
+		report.log("reusing persistent update session %s", activeStage)
+	} else {
+		stageName := fmt.Sprintf(".svn-lite-tmp-r%d-r%d", m.Revision, to)
+		stage = filepath.Join(root, stageName)
+		if _, err := os.Lstat(stage); err == nil {
+			return fmt.Errorf("orphan staging directory exists: %s; inspect it before retrying", stage)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.Mkdir(stage, 0700); err != nil {
+			return err
+		}
+		if err := initLocalDB(stage, m.Repository, to); err != nil {
+			_ = os.RemoveAll(stage)
+			return err
+		}
+		oldManifest, err := os.ReadFile(filepath.Join(root, manifestName))
+		if err != nil {
+			_ = os.RemoveAll(stage)
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(stage, "old-manifest.json"), oldManifest, 0600); err != nil {
+			_ = os.RemoveAll(stage)
+			return err
+		}
+		if err := setActiveSession(root, stageName, m.Revision, to); err != nil {
+			_ = os.RemoveAll(stage)
+			return err
+		}
+		report.log("created resumable session for r%d:r%d", m.Revision, to)
+	}
+	success := false
+	defer func() {
+		if success {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+
+	rawCount, err := prepareChangeDB(ctx, m.Repository, m.Revision, to, stage, report, opts)
 	if err != nil {
 		return err
 	}
-	defer unlock()
-	report.log("local update lock acquired")
-	report.log("checking for interrupted transaction recovery")
-	if err := recoverTransaction(root); err != nil {
-		return err
-	}
-	// Reload after acquiring the lock in case another process completed an update.
-	m, err = loadManifest(root)
+	effectiveCount, err := effectiveChangeCount(stage)
 	if err != nil {
 		return err
 	}
-	if to < m.Revision {
-		return fmt.Errorf("checkout advanced to revision %d while waiting for lock", m.Revision)
-	}
-	if to == m.Revision {
-		fmt.Printf("Already at revision %d\n", to)
+	report.log("Diff ready: %d unique paths, %d effective operations", rawCount, effectiveCount)
+	if opts.DiffOnly {
+		fmt.Printf("Diff saved for r%d:r%d (%d effective operations). Run update to apply it.\n", m.Revision, to, effectiveCount)
 		return nil
 	}
-	report.log("creating SQLite-backed change queue for r%d:r%d", m.Revision, to)
-	stage, err := os.MkdirTemp(root, ".svn-lite-tmp-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(stage)
-	oldManifest, err := os.ReadFile(filepath.Join(root, manifestName))
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(stage, "old-manifest.json"), oldManifest, 0600); err != nil {
-		return err
-	}
-	if err := initLocalDB(stage, m.Repository, to); err != nil {
-		return err
-	}
-	report.log("streaming SVN diff into SQLite (no in-memory changed-path slice)")
-	rawCount, err := prepareChangeDB(ctx, m.Repository, m.Revision, to, stage, report)
-	if err != nil {
-		return err
-	}
-	countDone := make(chan struct{})
-	report.heartbeat("counting effective changed paths in SQLite", countDone)
-	effectiveCount, err := effectiveChangeCount(stage)
-	close(countDone)
-	if err != nil {
-		return err
-	}
-	report.log("change detection complete: %d raw paths, %d effective paths", rawCount, effectiveCount)
+
 	if effectiveCount > 0 {
-		report.log("download plan: %d effective paths; worker count=%d", effectiveCount, opts.Workers)
-		mode := opts.DownloadMode
-		if mode == "" {
-			mode = "batch"
-		}
-		report.log("downloading changed content: mode=%s", mode)
-		switch mode {
-		case "batch":
-			if err := downloadChangesBatchWC(ctx, m.Repository, to, stage, report); err != nil {
-				return err
-			}
-		case "per-file":
-			if err := downloadChangesFromDB(ctx, m.Repository, to, stage, opts.Workers, report); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("unsupported download mode %q (use batch or per-file)", mode)
-		}
-		report.log("download complete; applying changes in batches of %d", updateBatchSize)
-		if err := applyChangesFromDB(root, stage, report); err != nil {
+		if err := syncChangesInBatches(ctx, root, m.Repository, to, stage, opts, report); err != nil {
 			if recoveryErr := recoverTransaction(root); recoveryErr != nil {
-				return fmt.Errorf("apply failed: %v; recovery failed: %w", err, recoveryErr)
+				return fmt.Errorf("batch update failed: %v; recovery failed: %w", err, recoveryErr)
 			}
 			return err
 		}
-	} else {
-		report.log("no file changes in requested revision range")
 	}
-	// Keep updates O(changed files), not O(total files). A full SHA-256
-	// inventory is opt-in because it is expensive for very large trees.
-	report.log("filesystem changes applied; updating revision metadata")
+	report.log("all file operations complete; committing Revision %d", to)
 	nextInventory := m.Inventory
 	if effectiveCount > 0 {
 		nextInventory = "none"
 	}
-	newManifest := &Manifest{
-		Version: 1, Repository: m.Repository, Revision: to,
-		LastSync: time.Now().UTC(), Inventory: nextInventory,
-	}
+	newManifest := &Manifest{Version: 1, Repository: m.Repository, Revision: to, LastSync: time.Now().UTC(), Inventory: nextInventory}
 	if err := saveManifest(root, newManifest); err != nil {
 		if recoveryErr := recoverTransaction(root); recoveryErr != nil {
 			return fmt.Errorf("%v; recovery failed: %w", err, recoveryErr)
@@ -252,9 +299,9 @@ func UpdateWithOptions(ctx context.Context, target string, requested int64, opts
 	}
 	if effectiveCount > 0 {
 		if err := markInventoryNone(root, m.Repository, to); err != nil {
-			if recoveryErr := recoverTransaction(root); recoveryErr != nil {
-				return fmt.Errorf("invalidate file index: %v; recovery failed: %w", err, recoveryErr)
-			}
+			return err
+		}
+		if err := clearJournal(root); err != nil {
 			return err
 		}
 	} else {
@@ -265,14 +312,10 @@ func UpdateWithOptions(ctx context.Context, target string, requested int64, opts
 			return err
 		}
 	}
-	if effectiveCount > 0 {
-		if err := clearJournal(root); err != nil {
-			if recoveryErr := recoverTransaction(root); recoveryErr != nil {
-				return fmt.Errorf("clear transaction journal: %v; recovery failed: %w", err, recoveryErr)
-			}
-			return err
-		}
+	if err := clearActiveSession(root); err != nil {
+		return err
 	}
+	success = true
 	report.log("update committed successfully")
 	fmt.Printf("Updated revision %d -> %d (%d changed paths)\n", m.Revision, to, rawCount)
 	return nil

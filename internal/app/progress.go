@@ -1,3 +1,4 @@
+// 更新参数及并发安全的进度输出。
 package app
 
 import (
@@ -7,10 +8,16 @@ import (
 )
 
 type UpdateOptions struct {
-	Verbose       bool
-	ProgressEvery time.Duration
-	Workers       int
-	DownloadMode  string
+	Verbose         bool
+	ProgressEvery   time.Duration
+	Workers         int
+	BatchSize       int
+	DiffRetries     int
+	DiffIdleTimeout time.Duration
+	DiffOnly        bool
+	FileRetries     int
+	RetryDelay      time.Duration
+	Prefetch        bool
 }
 
 type progressReporter struct {
@@ -38,7 +45,7 @@ func (p *progressReporter) log(format string, args ...any) {
 	fmt.Printf(format+"\n", args...)
 }
 
-func (p *progressReporter) heartbeat(label string, done <-chan struct{}) {
+func (p *progressReporter) heartbeat(label string, parsed func() int64, done <-chan struct{}) {
 	if !p.enabled {
 		return
 	}
@@ -50,7 +57,7 @@ func (p *progressReporter) heartbeat(label string, done <-chan struct{}) {
 			case <-done:
 				return
 			case <-ticker.C:
-				p.log("%s still running...", label)
+				p.log("%s still running, %d paths parsed in this attempt", label, parsed())
 			}
 		}
 	}()

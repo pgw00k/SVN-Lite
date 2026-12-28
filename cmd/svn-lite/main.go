@@ -1,3 +1,4 @@
+// SVN-Lite 命令入口，负责参数解析和中断信号传递。
 package main
 
 import (
@@ -16,7 +17,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, os.Args[1:]); err != nil {
+	if err := run(ctx, os.Args[1:]); err != nil && err != flag.ErrHelp {
 		fmt.Fprintln(os.Stderr, "svn-lite:", err)
 		os.Exit(1)
 	}
@@ -83,20 +84,38 @@ func run(ctx context.Context, args []string) error {
 		return app.SetRevision(ctx, *target, *rev)
 	case "update":
 		fs := flag.NewFlagSet("update", flag.ContinueOnError)
-		target := fs.String("target", ".", "checkout directory")
-		rev := fs.Int64("revision", -1, "target revision (default: HEAD)")
+		target := fs.String("target", ".", "managed directory")
+		rev := fs.Int64("revision", -1, "target revision (default: HEAD; resumes saved target if a session exists)")
 		verbose := fs.Bool("verbose", false, "show detailed update progress")
 		debug := fs.Bool("debug", false, "enable diagnostic progress output")
-		workers := fs.Int("workers", 4, "parallel workers for per-file fallback mode")
+		workers := fs.Int("workers", 4, "parallel changed-file downloads")
+		batchSize := fs.Int("batch-size", app.MaxUpdateBatchSize, "maximum effective paths per apply batch (one directory may contain many files)")
 		interval := fs.Duration("progress-every", 5*time.Second, "progress reporting interval")
-		downloadMode := fs.String("download-mode", "batch", "download mode: batch or per-file")
+		retries := fs.Int("diff-retries", 10, "additional retries per unfinished Diff directory")
+		idle := fs.Duration("diff-idle-timeout", app.DefaultDiffIdleTimeout, "timeout waiting for more SVN diff/list output")
+		diffOnly := fs.Bool("diff-only", false, "save the complete change plan and stop before downloading or applying files")
+		fileRetries := fs.Int("file-retries", 2, "additional retries for individual changed-file downloads")
+		retryDelay := fs.Duration("retry-delay", 5*time.Second, "delay between Diff/file retries")
+		prefetch := fs.Bool("prefetch", false, "download committed Diff checkpoints while the listing continues (uses more staging disk)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
+		if *batchSize < 1 || *batchSize > app.MaxUpdateBatchSize {
+			return fmt.Errorf("--batch-size must be between 1 and %d", app.MaxUpdateBatchSize)
+		}
 		return app.UpdateWithOptions(ctx, *target, *rev, app.UpdateOptions{
-			Verbose: *verbose || *debug, Workers: *workers,
-			ProgressEvery: *interval, DownloadMode: *downloadMode,
+			Verbose: *verbose || *debug, Workers: *workers, BatchSize: *batchSize,
+			ProgressEvery: *interval,
+			DiffOnly:      *diffOnly, DiffIdleTimeout: *idle,
+			DiffRetries: *retries, FileRetries: *fileRetries, RetryDelay: *retryDelay, Prefetch: *prefetch,
 		})
+	case "discard-session":
+		fs := flag.NewFlagSet("discard-session", flag.ContinueOnError)
+		target := fs.String("target", ".", "managed directory")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return app.DiscardSession(*target)
 	case "info":
 		fs := flag.NewFlagSet("info", flag.ContinueOnError)
 		target := fs.String("target", ".", "checkout directory")
@@ -175,7 +194,9 @@ Commands:
   set-url     --target DIR --url URL
   set-revision --target DIR --revision N
   checkout    --url URL [--revision N] [--target DIR]
-  update      [--target DIR] [--revision N] [--download-mode batch|per-file] [--debug] [--download-mode batch|per-file] [--debug] [--debug] [--progress-every 5s] [--workers 8] [--verbose] [--debug] [--workers N] [--progress-every 5s]
+  update      [--target DIR] [--revision N] [--debug] [--diff-only] [--diff-retries 10] [--diff-idle-timeout 2m]
+              [--workers 4] [--batch-size 500] [--file-retries 2] [--retry-delay 5s] [--prefetch]
+  discard-session --target DIR (explicitly discard a saved incomplete update)
   info        [--target DIR]
   remote-info --url URL
   verify      [--target DIR]

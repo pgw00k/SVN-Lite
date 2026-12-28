@@ -1,88 +1,32 @@
+// 按变更清单分批下载和应用文件，并恢复被中断的批次。
 package app
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
-	"sync"
-	"sync/atomic"
 	"time"
 )
 
-const updateBatchSize = 500
-
-type streamedTask struct {
-	change Change
-	url    string
-	target string
+type stagedChange struct {
+	Change
+	Status string
 }
 
-const effectiveChangesSQL = `SELECT COUNT(*) FROM pending_changes c
-WHERE NOT (c.kind='dir' AND c.item='modified')
-AND NOT EXISTS (SELECT 1 FROM pending_changes p
- WHERE p.kind='dir' AND p.item IN ('added','replaced','deleted')
- AND length(p.path)<length(c.path)
- AND substr(c.path,1,length(p.path)+1)=p.path||'/')`
+// 路径索引使用 SQLite 默认 BINARY 顺序，'/' 的下一个字节是 '0'。
+// 因此 [父路径+'/', 父路径+'0') 恰好是全部后代，可直接范围查找。
+// 目录替换为同名文件时，最终父记录为 added/file，也要屏蔽原目录里的删除项。
+const effectiveChangesFromSQL = ` FROM pending_changes c
+WHERE c.download_status<>'COVERED' AND NOT (c.kind='dir' AND c.item IN ('modified','none'))
+AND c.path NOT IN (
+ SELECT child.path FROM pending_changes parent CROSS JOIN pending_changes child
+ WHERE parent.item IN ('added','replaced','deleted')
+ AND child.path >= parent.path || '/' AND child.path < parent.path || '0'
+)`
 
-const effectiveChangesPageSQL = `SELECT c.path,c.item,c.kind FROM pending_changes c
-WHERE NOT (c.kind='dir' AND c.item='modified')
-AND NOT EXISTS (SELECT 1 FROM pending_changes p
- WHERE p.kind='dir' AND p.item IN ('added','replaced','deleted')
- AND length(p.path)<length(c.path)
- AND substr(c.path,1,length(p.path)+1)=p.path||'/')
-ORDER BY c.path`
-
-// prepareChangeDB streams svn diff XML directly into SQLite. Memory usage is
-// bounded independently of the number of changed paths.
-func prepareChangeDB(ctx context.Context, repository string, from, to int64, stage string, report *progressReporter) (int64, error) {
-	local, err := openLocalDB(stage)
-	if err != nil {
-		return 0, err
-	}
-	defer local.close()
-	tx, err := local.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	if _, err := tx.Exec(`DELETE FROM pending_changes; DELETE FROM txn_entries`); err != nil {
-		_ = tx.Rollback()
-		return 0, err
-	}
-	stmt, err := tx.Prepare(`INSERT INTO pending_changes(path,item,kind) VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET item=excluded.item,kind=excluded.kind`)
-	if err != nil {
-		_ = tx.Rollback()
-		return 0, err
-	}
-	var stored int64
-	var lastLog time.Time
-	diffDone := make(chan struct{})
-	report.heartbeat("svn diff is running; waiting for/reading repository change data", diffDone)
-	count, streamErr := streamChangesProgress(ctx, repository, from, to, func(n int64) {
-		report.log("SVN diff parsed %d paths", n)
-	}, func(ch Change) error {
-		if _, err := stmt.Exec(ch.Rel, ch.Item, ch.Kind); err != nil {
-			return err
-		}
-		stored++
-		if time.Since(lastLog) >= 5*time.Second {
-			report.log("stored %d changed paths in SQLite", stored)
-			lastLog = time.Now()
-		}
-		return nil
-	})
-	close(diffDone)
-	_ = stmt.Close()
-	if streamErr != nil {
-		_ = tx.Rollback()
-		return count, streamErr
-	}
-	if err := tx.Commit(); err != nil {
-		return count, err
-	}
-	return count, nil
-}
+const effectiveChangesSQL = `SELECT COUNT(*)` + effectiveChangesFromSQL
 
 func effectiveChangeCount(stage string) (int64, error) {
 	l, err := openLocalDB(stage)
@@ -95,9 +39,8 @@ func effectiveChangeCount(stage string) (int64, error) {
 	return n, err
 }
 
-// downloadChangesFromDB uses a bounded worker queue and never materializes the
-// complete change list or operation list in Go memory.
-func downloadChangesFromDB(ctx context.Context, repository string, revision int64, stage string, workers int, report *progressReporter) error {
+// 默认按页下载、应用并释放备份。下一页仅在当前批次安全提交后开始。
+func syncChangesInBatches(ctx context.Context, root, repository string, revision int64, stage string, opts UpdateOptions, report *progressReporter) error {
 	l, err := openLocalDB(stage)
 	if err != nil {
 		return err
@@ -108,235 +51,143 @@ func downloadChangesFromDB(ctx context.Context, repository string, revision int6
 		return err
 	}
 	if total == 0 {
-		report.log("download phase: no file downloads required")
 		return nil
 	}
-	rows, err := l.db.Query(effectiveChangesPageSQL)
-	if err != nil {
+	backupRoot := filepath.Join(stage, "backup")
+	// With no active transaction journal, leftovers here belong to batches
+	// whose APPLIED state was already committed.
+	if _, err := os.Stat(filepath.Join(root, transactionName)); os.IsNotExist(err) {
+		if err := os.RemoveAll(backupRoot); err != nil {
+			return err
+		}
+	}
+
+	downloader := BatchDownloader{Repository: repository, Revision: revision, Stage: stage, Options: opts, Report: report}
+	var applied int64
+	if err := l.db.QueryRow(effectiveChangesSQL + ` AND c.download_status='APPLIED'`).Scan(&applied); err != nil {
 		return err
 	}
-	if workers <= 0 {
-		workers = defaultWorkers
-	}
-	if workers > 64 {
-		workers = 64
-	}
-	if workers > runtime.NumCPU()*2 {
-		workers = runtime.NumCPU() * 2
-	}
-	workCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	jobs := make(chan streamedTask, workers*4)
-	errCh := make(chan error, 1)
-	var wg sync.WaitGroup
-	var done atomic.Int64
-	progressDone := make(chan struct{})
-	if report.enabled {
-		go func() {
-			ticker := time.NewTicker(report.interval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-progressDone:
-					return
-				case <-ticker.C:
-					report.log("download progress: %d/%d paths", done.Load(), total)
-				}
-			}
-		}()
-	}
-	worker := func() {
-		defer wg.Done()
-		for task := range jobs {
-			if workCtx.Err() != nil {
-				return
-			}
-			var e error
-			if task.change.Item == "deleted" {
-				done.Add(1)
-				continue
-			}
-			if task.change.Kind == "dir" && task.change.Item == "modified" {
-				done.Add(1)
-				continue
-			}
-			if task.change.Kind == "dir" {
-				e = export(workCtx, task.url, revision, task.target)
-			} else if task.change.Kind == "file" {
-				e = catTo(workCtx, task.url, revision, task.target)
-			} else {
-				e = fmt.Errorf("unsupported SVN node kind %q", task.change.Kind)
-			}
-			if e != nil {
-				select {
-				case errCh <- fmt.Errorf("download %s: %w", task.change.Rel, e):
-				default:
-				}
-				cancel()
-				return
-			}
-			done.Add(1)
+	report.log("apply plan: %d/%d already committed, batch limit %d", applied, total, opts.BatchSize)
+	lastPath := ""
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-	}
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go worker()
-	}
-	var sendErr error
-	for rows.Next() {
-		var ch Change
-		if err := rows.Scan(&ch.Rel, &ch.Item, &ch.Kind); err != nil {
-			sendErr = err
+		batch, err := downloader.Page(l.db, lastPath, false)
+		if err != nil {
+			return err
+		}
+		if len(batch) == 0 {
 			break
 		}
-		if workCtx.Err() != nil {
-			sendErr = workCtx.Err()
-			break
+		lastPath = batch[len(batch)-1].Rel
+		if err := downloader.Download(ctx, l.db, batch); err != nil {
+			return err
 		}
-		var dest string
-		if ch.Item != "deleted" && !(ch.Kind == "dir" && ch.Item == "modified") {
-			dest = filepath.Join(stage, "downloads", filepath.FromSlash(ch.Rel))
-			if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
-				sendErr = err
-				break
-			}
+		if err := applyStagedBatch(root, stage, l.db, batch, report); err != nil {
+			return err
 		}
-		task := streamedTask{change: ch, url: repositoryURL(repository, ch.Rel), target: dest}
-		select {
-		case jobs <- task:
-		case <-workCtx.Done():
-			sendErr = workCtx.Err()
-		}
-		if sendErr != nil {
-			break
-		}
+		applied += int64(len(batch))
+		report.log("batch committed: %d effective paths applied; %d/%d", len(batch), applied, total)
 	}
-	if err := rows.Err(); err != nil && sendErr == nil {
-		sendErr = err
-	}
-	_ = rows.Close()
-	close(jobs)
-	wg.Wait()
-	close(progressDone)
-	select {
-	case e := <-errCh:
-		return e
-	default:
-	}
-	if sendErr != nil {
-		return sendErr
-	}
-	if err := workCtx.Err(); err != nil {
+	// Mark directory property-only changes complete for session bookkeeping.
+	if _, err := l.db.Exec(`UPDATE pending_changes SET download_status='APPLIED' WHERE kind='dir' AND item='modified'`); err != nil {
 		return err
 	}
-	report.log("download phase complete: %d/%d paths", done.Load(), total)
+	report.log("all update batches applied: %d effective paths", applied)
 	return nil
 }
 
-// applyChangesFromDB journals each bounded batch in SQLite before touching the
-// target tree. A process crash can therefore recover without a giant JSON list.
-func applyChangesFromDB(root, stage string, report *progressReporter) error {
-	l, err := openLocalDB(stage)
+func applyStagedBatch(root, stage string, db *sql.DB, batch []stagedChange, report *progressReporter) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	backupRoot := filepath.Join(stage, "backup")
+	if err := os.RemoveAll(backupRoot); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(backupRoot, 0755); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`DELETE FROM txn_entries`); err != nil {
+		return err
+	}
+	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
-	defer l.close()
-	var count int64
-	if err := l.db.QueryRow(effectiveChangesSQL).Scan(&count); err != nil {
+	for _, entry := range batch {
+		dst := filepath.Join(root, filepath.FromSlash(entry.Rel))
+		if err := ensureNoSymlinkParents(root, dst); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO txn_entries(path,existed) VALUES(?,?)`, entry.Rel, boolInt(pathExists(dst))); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
-	backupRoot := filepath.Join(stage, "backup")
-	if err := os.MkdirAll(backupRoot, 0755); err != nil {
+	if _, err := db.Exec(`UPDATE update_session SET phase='applying',updated_at=? WHERE id=1`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return err
 	}
 	journal := transactionJournal{Version: 2, Stage: filepath.Base(stage)}
 	if err := writeJournal(root, journal); err != nil {
 		return err
 	}
-	lastPath := ""
-	var applied int64
-	for applied < count {
-		rows, err := l.db.Query(`SELECT c.path,c.item,c.kind FROM pending_changes c
-WHERE c.path > ? AND NOT (c.kind='dir' AND c.item='modified')
-AND NOT EXISTS (SELECT 1 FROM pending_changes p
- WHERE p.kind='dir' AND p.item IN ('added','replaced','deleted')
- AND length(p.path)<length(c.path)
- AND substr(c.path,1,length(p.path)+1)=p.path||'/')
-ORDER BY c.path LIMIT ?`, lastPath, updateBatchSize)
-		if err != nil {
-			return err
-		}
-		var batch []Change
-		for rows.Next() {
-			var ch Change
-			if err := rows.Scan(&ch.Rel, &ch.Item, &ch.Kind); err != nil {
-				_ = rows.Close()
+	report.log("applying batch of %d paths", len(batch))
+	for i, entry := range batch {
+		dst := filepath.Join(root, filepath.FromSlash(entry.Rel))
+		backup := filepath.Join(backupRoot, filepath.FromSlash(entry.Rel))
+		if pathExists(dst) {
+			if err := os.MkdirAll(filepath.Dir(backup), 0755); err != nil {
 				return err
 			}
-			batch = append(batch, ch)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		_ = rows.Close()
-		if len(batch) == 0 {
-			break
-		}
-		lastPath = batch[len(batch)-1].Rel
-		if report.enabled {
-			report.log("apply batch: preparing paths %d-%d of %d", applied+1, applied+int64(len(batch)), count)
-		}
-		tx, err := l.db.Begin()
-		if err != nil {
-			return err
-		}
-		for _, ch := range batch {
-			dst := filepath.Join(root, filepath.FromSlash(ch.Rel))
-			if err := ensureNoSymlinkParents(root, dst); err != nil {
-				_ = tx.Rollback()
-				return err
-			}
-			_, err = tx.Exec(`INSERT INTO txn_entries(path,existed) VALUES(?,?)`, ch.Rel, boolInt(pathExists(dst)))
-			if err != nil {
-				_ = tx.Rollback()
+			if err := os.Rename(dst, backup); err != nil {
 				return err
 			}
 		}
-		if err := tx.Commit(); err != nil {
-			return err
+		if entry.Item != "deleted" {
+			src := filepath.Join(stage, "downloads", filepath.FromSlash(entry.Rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+				return err
+			}
+			if err := os.Rename(src, dst); err != nil {
+				return err
+			}
 		}
-		report.log("apply batch journal committed: %d paths", len(batch))
-		for _, ch := range batch {
-			dst := filepath.Join(root, filepath.FromSlash(ch.Rel))
-			backup := filepath.Join(backupRoot, filepath.FromSlash(ch.Rel))
-			if pathExists(dst) {
-				if err := os.MkdirAll(filepath.Dir(backup), 0755); err != nil {
-					return err
-				}
-				if err := os.Rename(dst, backup); err != nil {
-					return err
-				}
-			}
-			if ch.Item != "deleted" {
-				src := filepath.Join(stage, "downloads", filepath.FromSlash(ch.Rel))
-				if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-					return err
-				}
-				if err := os.Rename(src, dst); err != nil {
-					return err
-				}
-			}
-			applied++
-			if report.enabled && (applied%100 == 0 || applied == count) {
-				report.log("apply progress: %d/%d paths applied", applied, count)
-			}
+		if report.enabled && (i+1)%100 == 0 {
+			report.log("batch apply progress: %d/%d", i+1, len(batch))
 		}
 	}
-	if applied != count {
-		return fmt.Errorf("apply stopped early: applied %d of %d effective paths", applied, count)
+	tx, err = db.Begin()
+	if err != nil {
+		return err
 	}
-	report.log("apply phase complete: %d/%d paths", applied, count)
+	for _, entry := range batch {
+		if _, err := tx.Exec(`UPDATE pending_changes SET download_status='APPLIED',last_error='' WHERE path=?`, entry.Rel); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE update_session SET phase='diff_complete',updated_at=? WHERE id=1`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if err := clearJournal(root); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`DELETE FROM txn_entries`); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(backupRoot); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -353,9 +204,9 @@ func recoverSQLiteTransaction(root string, j transactionJournal, stage string) e
 	if err != nil {
 		return err
 	}
-	defer l.close()
 	rows, err := l.db.Query(`SELECT path,existed FROM txn_entries ORDER BY seq DESC`)
 	if err != nil {
+		l.close()
 		return err
 	}
 	backupRoot := filepath.Join(stage, "backup")
@@ -363,59 +214,103 @@ func recoverSQLiteTransaction(root string, j transactionJournal, stage string) e
 		var rel string
 		var existed int
 		if err := rows.Scan(&rel, &existed); err != nil {
-			_ = rows.Close()
+			rows.Close()
+			l.close()
 			return err
 		}
 		if err := validateRel(rel); err != nil {
-			_ = rows.Close()
+			rows.Close()
+			l.close()
 			return err
 		}
 		dst := filepath.Join(root, filepath.FromSlash(rel))
 		if err := ensureNoSymlinkParents(root, dst); err != nil {
-			_ = rows.Close()
+			rows.Close()
+			l.close()
 			return err
 		}
 		backup := filepath.Join(backupRoot, filepath.FromSlash(rel))
+		staged := filepath.Join(stage, "downloads", filepath.FromSlash(rel))
 		if existed != 0 {
 			if pathExists(backup) {
-				if err := os.RemoveAll(dst); err != nil {
-					_ = rows.Close()
-					return err
+				if pathExists(dst) && !pathExists(staged) {
+					if err := os.MkdirAll(filepath.Dir(staged), 0755); err != nil {
+						rows.Close()
+						l.close()
+						return err
+					}
+					if err := os.Rename(dst, staged); err != nil {
+						rows.Close()
+						l.close()
+						return err
+					}
+				} else if pathExists(dst) {
+					if err := os.RemoveAll(dst); err != nil {
+						rows.Close()
+						l.close()
+						return err
+					}
 				}
 				if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-					_ = rows.Close()
+					rows.Close()
+					l.close()
 					return err
 				}
 				if err := os.Rename(backup, dst); err != nil {
-					_ = rows.Close()
+					rows.Close()
+					l.close()
 					return err
 				}
 			}
-		} else if err := os.RemoveAll(dst); err != nil {
-			_ = rows.Close()
-			return err
+		} else if pathExists(dst) {
+			if !pathExists(staged) {
+				if err := os.MkdirAll(filepath.Dir(staged), 0755); err != nil {
+					rows.Close()
+					l.close()
+					return err
+				}
+				if err := os.Rename(dst, staged); err != nil {
+					rows.Close()
+					l.close()
+					return err
+				}
+			} else if err := os.RemoveAll(dst); err != nil {
+				rows.Close()
+				l.close()
+				return err
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
+		rows.Close()
+		l.close()
 		return err
 	}
-	_ = rows.Close()
-	l.close()
-	oldManifest := filepath.Join(stage, "old-manifest.json")
-	if data, err := os.ReadFile(oldManifest); err == nil {
-		tmp := filepath.Join(root, manifestName+".recover")
-		if err := os.WriteFile(tmp, data, 0644); err != nil {
-			return err
-		}
-		if err := replaceFile(tmp, filepath.Join(root, manifestName)); err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
+	rows.Close()
+	if _, err := l.db.Exec(`UPDATE pending_changes SET download_status='STAGED' WHERE path IN (SELECT path FROM txn_entries)`); err != nil {
+		l.close()
 		return err
-	} else {
-		// Manifest absence is not expected for an SVN-Lite update transaction.
-		return fmt.Errorf("old manifest missing from interrupted transaction")
+	}
+	if _, err := l.db.Exec(`DELETE FROM txn_entries`); err != nil {
+		l.close()
+		return err
+	}
+	_, err = l.db.Exec(`UPDATE update_session SET phase='diff_complete',updated_at=? WHERE id=1`, time.Now().UTC().Format(time.RFC3339Nano))
+	l.close()
+	if err != nil {
+		return err
+	}
+	oldManifest := filepath.Join(stage, "old-manifest.json")
+	data, err := os.ReadFile(oldManifest)
+	if err != nil {
+		return fmt.Errorf("old manifest missing from interrupted transaction: %w", err)
+	}
+	tmp := filepath.Join(root, manifestName+".recover")
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return err
+	}
+	if err := replaceFile(tmp, filepath.Join(root, manifestName)); err != nil {
+		return err
 	}
 	if old, err := loadManifest(root); err == nil {
 		if err := markInventoryNone(root, old.Repository, old.Revision); err != nil {
@@ -425,5 +320,6 @@ func recoverSQLiteTransaction(root string, j transactionJournal, stage string) e
 	if err := clearJournal(root); err != nil {
 		return err
 	}
-	return os.RemoveAll(stage)
+	// Keep staged downloads and the session database for the next invocation.
+	return nil
 }

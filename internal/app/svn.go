@@ -1,17 +1,17 @@
+// SVN 命令封装、故障分类与固定版本的文件下载。
 package app
 
 import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -72,16 +72,6 @@ func remoteRevisionProgress(ctx context.Context, repository string, heartbeat fu
 	return n, nil
 }
 
-type diffXML struct {
-	Paths struct {
-		Entries []struct {
-			Path string `xml:",chardata"`
-			Item string `xml:"item,attr"`
-			Kind string `xml:"kind,attr"`
-		} `xml:"path"`
-	} `xml:"paths"`
-}
-
 type Change struct {
 	Rel  string
 	Item string
@@ -101,124 +91,81 @@ func getChangesProgress(ctx context.Context, repository string, from, to int64, 
 	return changes, err
 }
 
-// streamChangesProgress parses svn diff XML incrementally and sends each path
-// to the caller. It never retains the complete change list in memory.
-func streamChangesProgress(ctx context.Context, repository string, from, to int64, progress func(int64), consume func(Change) error) (int64, error) {
-	if to < from {
-		return 0, fmt.Errorf("target revision %d is older than local revision %d; use reset", to, from)
+type DiffStreamError struct {
+	Command   string
+	Parsed    int64
+	ExitCode  int
+	Stderr    string
+	ParseErr  error
+	WaitErr   error
+	Retryable bool
+}
+
+func (e *DiffStreamError) Error() string {
+	command := e.Command
+	if command == "" {
+		command = "diff"
 	}
-	args := []string{"--non-interactive", "diff", "--summarize", "--xml", "-r", fmt.Sprintf("%d:%d", from, to), repository}
-	cmd := exec.CommandContext(ctx, "svn", args...)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return 0, err
+	parts := []string{fmt.Sprintf("SVN %s stream failed after %d parsed entries", command, e.Parsed)}
+	if e.ParseErr != nil {
+		parts = append(parts, "XML: "+e.ParseErr.Error())
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return 0, err
+	if e.WaitErr != nil {
+		parts = append(parts, "process: "+e.WaitErr.Error())
+	} else {
+		parts = append(parts, "process exit: 0")
 	}
-	var parsed atomic.Int64
-	done := make(chan struct{})
-	if progress != nil {
-		go func() {
-			ticker := time.NewTicker(2 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-ticker.C:
-					progress(parsed.Load())
-				}
-			}
-		}()
+	if e.Stderr != "" {
+		parts = append(parts, "stderr: "+e.Stderr)
 	}
-	closeDone := func() { close(done) }
-	base, err := url.Parse(repository)
-	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		closeDone()
-		return 0, err
+	return strings.Join(parts, "; ")
+}
+
+func (e *DiffStreamError) IsRetryable() bool { return e.Retryable }
+
+func retryableSVNFailure(parseErr, waitErr error, stderr string, ctxErr error) bool {
+	if ctxErr != nil {
+		return false // user cancellation / shutdown is not a transport retry
 	}
-	decoder := xml.NewDecoder(stdout)
-	for {
-		token, tokenErr := decoder.Token()
-		if tokenErr == io.EOF {
-			break
-		}
-		if tokenErr != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			closeDone()
-			return parsed.Load(), fmt.Errorf("parse svn diff XML after %d paths: %w", parsed.Load(), tokenErr)
-		}
-		start, ok := token.(xml.StartElement)
-		if !ok || start.Name.Local != "path" {
-			continue
-		}
-		var entry struct {
-			Path string `xml:",chardata"`
-			Item string `xml:"item,attr"`
-			Kind string `xml:"kind,attr"`
-		}
-		if err := decoder.DecodeElement(&entry, &start); err != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			closeDone()
-			return parsed.Load(), err
-		}
-		u, err := url.Parse(strings.TrimSpace(entry.Path))
-		if err != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			closeDone()
-			return parsed.Load(), err
-		}
-		if u.Scheme != base.Scheme || u.Host != base.Host {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			closeDone()
-			return parsed.Load(), fmt.Errorf("changed path outside repository URL: %s", entry.Path)
-		}
-		basePath := strings.TrimSuffix(base.EscapedPath(), "/")
-		changedPath := u.EscapedPath()
-		if changedPath == basePath || !strings.HasPrefix(changedPath, basePath+"/") {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			closeDone()
-			return parsed.Load(), fmt.Errorf("changed path outside repository root: %s", entry.Path)
-		}
-		rel, err := url.PathUnescape(strings.TrimPrefix(changedPath, basePath+"/"))
-		if err != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			closeDone()
-			return parsed.Load(), err
-		}
-		if err := validateRel(rel); err != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			closeDone()
-			return parsed.Load(), err
-		}
-		if err := consume(Change{Rel: rel, Item: entry.Item, Kind: entry.Kind}); err != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			closeDone()
-			return parsed.Load(), fmt.Errorf("store changed path %s: %w", rel, err)
-		}
-		parsed.Add(1)
+	msg := strings.ToLower(stderr)
+	// 权限、证书、版本和路径错误优先于截断信号，避免错误配置反复重连。
+	permanent := []string{
+		"e170001", "e175013", "e170000", "e160013", "e215004", "e215000",
+		"e160006", "e230001", "e195012", "e200009", "no such revision",
+		"authentication failed", "authorization failed", "authentication required",
+		"could not authenticate", "forbidden", "not found",
+		"repository not found", "does not exist",
 	}
-	closeDone()
-	if err := cmd.Wait(); err != nil {
-		return parsed.Load(), fmt.Errorf("svn diff --summarize failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+	for _, marker := range permanent {
+		if strings.Contains(msg, marker) {
+			return false
+		}
 	}
-	if progress != nil {
-		progress(parsed.Load())
+	if unexpectedEOF(parseErr) || errors.Is(parseErr, errDiffIdle) {
+		return true
 	}
-	return parsed.Load(), nil
+	if waitErr == nil && parseErr == nil {
+		return false
+	}
+	transient := []string{
+		"unexpected eof", "eof", "connection reset", "connection aborted",
+		"connection timed out", "operation timed out", "timed out",
+		"could not connect", "connection refused", "connection closed",
+		"network is unreachable", "network error", "broken pipe",
+		"e175002", "e175003", "e170013", "e120108", "e120105",
+		"e120109", "e730061", "e730054", "e730053",
+		"408", "429", "500", "502", "503", "504",
+		"bad gateway", "service unavailable", "gateway timeout",
+		"temporarily unavailable",
+	}
+	for _, marker := range transient {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	// Unknown errors are not retried automatically: they may be local parsing,
+	// path-validation, or database failures rather than transient network faults.
+	return false
 }
 
 func validateRel(rel string) error {
@@ -240,7 +187,7 @@ func export(ctx context.Context, repository string, revision int64, target strin
 	if err := os.RemoveAll(target); err != nil {
 		return err
 	}
-	args := []string{"--non-interactive", "export", "-r", strconv.FormatInt(revision, 10), repository, target}
+	args := []string{"--non-interactive", "export", "-r", strconv.FormatInt(revision, 10), pinnedURL(repository, revision), target}
 	cmd := exec.CommandContext(ctx, "svn", args...)
 	cmd.Stdout = io.Discard
 	var stderr bytes.Buffer
@@ -252,7 +199,7 @@ func export(ctx context.Context, repository string, revision int64, target strin
 }
 
 func catTo(ctx context.Context, repository string, revision int64, target string) error {
-	cmd := exec.CommandContext(ctx, "svn", "--non-interactive", "cat", "-r", strconv.FormatInt(revision, 10), repository)
+	cmd := exec.CommandContext(ctx, "svn", "--non-interactive", "cat", "-r", strconv.FormatInt(revision, 10), pinnedURL(repository, revision))
 	f, err := os.Create(target)
 	if err != nil {
 		return err

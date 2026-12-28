@@ -88,6 +88,11 @@ func SetURL(ctx context.Context, target, repository string) error {
 	if err := recoverTransaction(root); err != nil {
 		return err
 	}
+	if _, _, _, active, err := getActiveSession(root); err != nil {
+		return err
+	} else if active {
+		return fmt.Errorf("cannot change repository URL or declared revision while an update session is active; resume or discard the session first")
+	}
 	m, err := loadManifest(root)
 	if err != nil {
 		return err
@@ -127,6 +132,11 @@ func SetRevision(ctx context.Context, target string, revision int64) error {
 	if err := recoverTransaction(root); err != nil {
 		return err
 	}
+	if _, _, _, active, err := getActiveSession(root); err != nil {
+		return err
+	} else if active {
+		return fmt.Errorf("cannot change repository URL or declared revision while an update session is active; resume or discard the session first")
+	}
 	m, err := loadManifest(root)
 	if err != nil {
 		return err
@@ -157,5 +167,60 @@ func validateRepositoryURL(raw string) error {
 	if strings.Contains(raw, "\n") || strings.Contains(raw, "\r") {
 		return fmt.Errorf("invalid SVN URL")
 	}
+	return nil
+}
+
+// DiscardSession removes only the explicitly recorded incomplete update stage.
+// It refuses to run while a filesystem transaction journal is present.
+func DiscardSession(target string) error {
+	root, err := filepath.Abs(target)
+	if err != nil {
+		return err
+	}
+	unlock, err := acquireLock(root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, err := os.Stat(filepath.Join(root, transactionName)); err == nil {
+		return fmt.Errorf("an active filesystem transaction journal exists; run update to recover it before discarding the session")
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	stageName, from, to, ok, err := getActiveSession(root)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		fmt.Println("No resumable update session.")
+		return nil
+	}
+	if filepath.Base(stageName) != stageName || !strings.HasPrefix(stageName, ".svn-lite-tmp-") {
+		return fmt.Errorf("invalid session stage name %q", stageName)
+	}
+	stage := filepath.Join(root, stageName)
+	if _, err := os.Stat(stage); err != nil {
+		return fmt.Errorf("session staging directory is missing; cannot safely determine whether files were already applied: %w", err)
+	}
+	db, openErr := openLocalDB(stage)
+	if openErr != nil {
+		return openErr
+	}
+	var applied int64
+	queryErr := db.db.QueryRow(`SELECT COUNT(*) FROM pending_changes WHERE download_status='APPLIED'`).Scan(&applied)
+	db.close()
+	if queryErr != nil {
+		return queryErr
+	}
+	if applied > 0 {
+		return fmt.Errorf("session has already applied %d paths; discarding would leave a mixed-revision directory. Resume the same update target instead", applied)
+	}
+	if err := os.RemoveAll(stage); err != nil {
+		return err
+	}
+	if err := clearActiveSession(root); err != nil {
+		return err
+	}
+	fmt.Printf("Discarded update session r%d:r%d and its staged changed files.\\n", from, to)
 	return nil
 }

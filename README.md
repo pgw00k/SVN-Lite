@@ -1,7 +1,5 @@
 # SVN-Lite
 
-**Version: V0.2 (reliability update)**
-
 A single-machine, read-only SVN snapshot synchronizer. It uses the official `svn` CLI and never creates an SVN working copy or `.svn` directory.
 
 ## Requirements
@@ -36,13 +34,30 @@ svn-lite reset --url https://svn.example.com/repos/project --revision 1500 --tar
 The target directory must not already contain unrelated data for `checkout` or `reset`.
 `update` overwrites locally modified files because this tool is designed for read-only deployment directories.
 
+## Resuming an interrupted update
+
+Use the same target to resume an existing session. The first command below saves the change plan in SQLite. It leaves the local revision and project files in place. The second command reuses that plan and applies up to ten effective paths at a time.
+
+```powershell
+.\svn-lite.exe update --target E:\MyProject --diff-only --debug
+.\svn-lite.exe update --target E:\MyProject --batch-size 10 --workers 2 --debug
+```
+
+- A plain `update` performs both phases. An active session keeps its original base and target revision even if HEAD advances. Run `update` once more after that session commits to check for a newer HEAD.
+- A new session first requests a recursive summary. After a transient interruption, SVN-Lite splits the unfinished directory into immediate changes and child directories. A completed directory leaves the SQLite queue permanently. An interrupted directory may replay entries, which are deduplicated by path.
+- `--diff-retries 10` allows ten additional attempts per pending directory. Splitting the directory consumes the same retry budget. `--retry-delay 5s` sets the first delay, with exponential backoff up to one minute. `--diff-idle-timeout 2m` limits time waiting for more output from `svn diff` or `svn list`. A single large, flat directory can still exhaust its retry budget.
+- Preserve `.svn-lite-tmp-r*-r*` and the root SQLite file when retrying. The session records completed directories and staged or applied operations. An interrupted legacy Diff session keeps its saved paths and starts with a shallow root comparison.
+- The default `--prefetch=false` limits normal staging to one apply batch. `--batch-size` accepts 1 through 500 paths and defaults to 500. It counts operations, so a large file or a directory export can still require substantial space. Enabling prefetch can accumulate payloads across batches and is incompatible with `--diff-only`.
+
+See [Diff recovery and regression notes in Chinese](docs/DIFF-RECOVERY.md) for details. The version-specific sections below describe earlier releases.
+
 ## Important behavior and limitations
 
 - `checkout` uses `svn export`; no `.svn` metadata is created.
 - `update` gets a summarized change list and downloads the target revision's complete contents for changed files.
 - Directories added/replaced are exported recursively. Deleted paths are removed.
-- A manifest (`.svn-lite.json`) records the repository URL, revision, and SHA-256/size for regular files.
-- Downloads are staged and run with up to 8 workers.
+- A manifest (`.svn-lite.json`) records the repository URL and revision. The optional `index` command builds a full file inventory in SQLite.
+- Downloads use four workers by default, with a maximum of 32. A successful payload is marked `STAGED` immediately.
 - Updates are serialized with a lock file beside the target directory.
 - Before applying changes, SVN-Lite writes a transaction journal and copies the old manifest. On the next `update`, `verify`, or `info`, an interrupted transaction is rolled back before continuing.
 - Files are replaced from same-volume staging paths; manifest replacement is performed after all file operations succeed.
@@ -50,7 +65,7 @@ The target directory must not already contain unrelated data for `checkout` or `
 - `verify` checks the current manifest against local files and reports missing, changed, and unexpected files. It does not repair files.
 - SVN externals are not recursively synchronized. The tool reports their presence only indirectly through SVN's export behavior; configure your repository accordingly.
 - SVN properties such as executable bits and symlinks are not fully reproduced. A symlink in the exported tree causes manifest generation to fail rather than silently treating it as a regular file.
-- A stale lock file may remain after a forced process kill. Confirm no SVN-Lite process is running, then remove `<target>.svn-lite.lock` before retrying.
+- Windows releases new lock files when the process exits. For a legacy lock or a stale lock on another platform, confirm no SVN-Lite process is using that target before renaming the lock.
 - The target directory should be treated as read-only by users/processes. `verify` detects content changes, but OS read-only permissions are not applied automatically.
 - This initial implementation supports repository URLs accessible by the local SVN CLI. Credentials should be configured using SVN's normal auth mechanisms; passwords are not accepted as command-line arguments.
 
@@ -417,3 +432,107 @@ Batch mode passes changed targets through SVN's `--targets` option, avoiding Win
 ### V0.3.5 staging I/O optimization
 
 After the single batched `svn update` finishes, SVN-Lite moves updated entries from the sparse working copy into the transaction download area using same-filesystem renames. It does not copy file bytes a second time. This reduces local disk I/O and temporary disk-space pressure for large updates.
+
+
+## V0.3.6: resumable Diff checkpoints without a temporary SVN working copy
+
+V0.3.6 deliberately removes the sparse temporary SVN working-copy download mode. It does not clone or export the 500 GB project into a second working tree.
+
+For an update from rA to rB, SVN-Lite creates a deterministic staging directory containing only the changed payloads that are being downloaded. The base/target revisions and the staging directory name are recorded in the main `.svn-lite.db`.
+
+### Diff recovery
+
+- `pending_changes` is stored in the persistent session database.
+- Diff rows are committed every 250 paths.
+- If SVN closes the XML stream unexpectedly, the current incomplete SQLite transaction is rolled back while previous checkpoints remain.
+- SVN-Lite retries the same rA:rB Diff from the beginning (default 3 additional retries).
+- Paths are UPSERTed by their repository-relative path, so replay is idempotent and already-staged download states are preserved.
+- A completed Diff is marked `diff_complete`; later invocations skip Diff entirely and continue downloads.
+
+SVN's `diff --summarize` has no general path cursor, so the tool cannot resume the server stream at path 2,900. It replays the same revision range and reuses the already committed SQLite rows. This avoids losing progress and avoids starting over at the file-download phase, though the server still has to resend the Diff listing.
+
+### Download and apply recovery
+
+- Changed files are fetched directly with `svn cat` into per-file `.part` files under the session staging directory; added/replaced directories use `svn export` for that changed directory only.
+- A file is marked `STAGED` only after its download completes and the `.part` file is atomically renamed.
+- On restart, `STAGED` files are skipped; only missing/pending payloads are downloaded.
+- The transaction recovery path restores the old target files and moves new payloads back into the session staging directory, preserving the Diff and downloads for replay.
+- No full repository copy or temporary SVN working copy is created. Temporary disk usage is proportional to the changed payloads and rollback data, not the unchanged 500 GB tree.
+
+Run:
+
+```powershell
+svn-lite.exe update --target E:\MyProject --debug --progress-every 5s --workers 4 --diff-retries 3 --retry-delay 5s
+```
+
+If an update session is interrupted, run the same command again. If you explicitly want to abandon it:
+
+```powershell
+svn-lite.exe discard-session --target E:\MyProject
+```
+
+Do not discard a session unless you intentionally want to delete its staged changed files and start that revision range again. If `HEAD` advances while a session is incomplete, a plain `update` resumes the saved target revision first; run `update` again afterward to catch up to the newer HEAD.
+
+### Binary files
+
+This no-working-copy mode currently downloads changed files as complete contents using `svn cat`; SVN-Lite does not apply binary deltas to plain files. Binary delta reconstruction is intentionally deferred. This is a deliberate trade-off to avoid a full temporary working copy and preserve simple file-level retry semantics.
+
+
+### Checkpoint prefetch
+
+With `--prefetch=true`, each full checkpoint of 250 paths becomes available to the downloader before the listing completes. The complete change plan is still required before applying changes, because a later directory operation may cover earlier child entries. Prefetch is disabled by default.
+
+Disable checkpoint prefetch if it overloads an unstable SVN server:
+
+```powershell
+svn-lite.exe update --target E:\MyProject --debug --prefetch=false
+```
+
+
+### Bounded disk usage during apply
+
+With the default `--prefetch=false`, after Diff completes SVN-Lite downloads and applies at most 500 effective paths per batch. Each batch is committed before the next batch is fetched. Existing target files are moved to a same-filesystem backup directory (rename, not a second copy); after the batch is durably marked `APPLIED`, its backup is removed. Therefore staging payload is normally bounded by one batch rather than all changed files.
+
+If the process stops during a batch, recovery rolls back only that in-progress batch and moves its new payloads back to staging. Previously committed batches remain marked `APPLIED` and are skipped on resume. The overall Revision is advanced only after every batch is complete.
+
+A single added/replaced directory is exported as one subtree and can itself be large. `--prefetch=true` is optional and can stage payloads before Diff completes; it is disabled by default to conserve disk space.
+
+`discard-session` is refused after any paths have been marked `APPLIED`, because deleting the session would leave the project at a mixed revision. In that case, resume the same update target until it completes.
+
+
+## V0.3.6 operational notes
+
+The V0.3.5 sparse temporary working-copy batch mode has been removed from `update`. V0.3.6 intentionally updates the managed directory directly and stages only changed payloads. The default update path never performs `svn checkout` and never creates a temporary working copy.
+
+The default `--prefetch=false` mode waits until the Diff listing is complete, then downloads/applies up to 500 effective paths per batch. This bounds staging disk use to one batch in normal operation. The `--prefetch=true` option overlaps downloads with Diff listing but may accumulate more staged changed payloads, so leave it disabled when conserving disk space is the priority.
+
+
+## V0.3.7: reliable SVN Diff stream and transient retry
+
+V0.3.7 fixes the Diff XML EOF handling:
+
+- The XML parser no longer immediately kills `svn` when it sees an unexpected EOF.
+- SVN stdout and stderr are drained independently. The process is waited for, and its exit code and complete stderr are collected before the error is reported.
+- Errors are classified. Unexpected/truncated XML, connection resets/timeouts, common transient SVN RA errors (`E175002`, `E175003`, `E170013`, `E120108`) and HTTP 502/503/504 are retryable. Authentication/authorization and missing repository/path errors are not retried.
+- Diff rows continue to be committed to SQLite every 250 parsed paths. A failed attempt rolls back only its current uncommitted batch; previously committed paths remain.
+- A retry replays the same base/target revision range and UPSERTs by path. Existing `STAGED`/`APPLIED` states are preserved unless the change kind/item for that path actually changed.
+- Retry delay uses exponential backoff, capped at 60 seconds. The CLI default is 10 additional Diff retries.
+
+Run:
+
+```powershell
+svn-lite.exe update --target E:\MyProject --debug --progress-every 5s --diff-retries 10 --retry-delay 5s
+```
+
+Backoff sequence with the default delay: 5s, 10s, 20s, 40s, 60s, then 60s for further retries.
+
+A failed Diff session remains associated with its original base and target revisions. Run the same `update` command again to resume that session. If a session is active, an update without `--revision` resumes its saved target revision first; it does not silently change the target to a newer HEAD.
+
+The error now includes:
+- number of paths parsed in the failed attempt;
+- SVN process exit code;
+- SVN stderr;
+- XML parser error, if any;
+- whether SVN-Lite classified the failure as retryable.
+
+This change does not solve server-side instability, but it avoids treating a truncated stream as a local XML-buffer problem and makes transient failures recoverable without discarding committed Diff checkpoints.
