@@ -109,6 +109,13 @@ func run(ctx context.Context, args []string) error {
 			DiffOnly:      *diffOnly, DiffIdleTimeout: *idle,
 			DiffRetries: *retries, FileRetries: *fileRetries, RetryDelay: *retryDelay, Prefetch: *prefetch,
 		})
+	case "failures":
+		fs := flag.NewFlagSet("failures", flag.ContinueOnError)
+		target := fs.String("target", ".", "managed directory")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return app.Failures(*target, os.Stdout)
 	case "discard-session":
 		fs := flag.NewFlagSet("discard-session", flag.ContinueOnError)
 		target := fs.String("target", ".", "managed directory")
@@ -196,6 +203,7 @@ Commands:
   checkout    --url URL [--revision N] [--target DIR]
   update      [--target DIR] [--revision N] [--debug] [--diff-only] [--diff-retries 10] [--diff-idle-timeout 2m]
               [--workers 4] [--batch-size 500] [--file-retries 2] [--retry-delay 5s] [--prefetch]
+  failures    [--target DIR] (list unresolved downloads and apply errors)
   discard-session --target DIR (explicitly discard a saved incomplete update)
   info        [--target DIR]
   remote-info --url URL

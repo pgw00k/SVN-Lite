@@ -3,7 +3,6 @@ package app
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,10 +18,10 @@ type stagedChange struct {
 // 因此 [父路径+'/', 父路径+'0') 恰好是全部后代，可直接范围查找。
 // 目录替换为同名文件时，最终父记录为 added/file，也要屏蔽原目录里的删除项。
 const effectiveChangesFromSQL = ` FROM pending_changes c
-WHERE c.download_status<>'COVERED' AND NOT (c.kind='dir' AND c.item IN ('modified','none'))
+WHERE c.download_status NOT IN ('COVERED','MERGED') AND NOT (c.kind='dir' AND c.item IN ('modified','none'))
 AND c.path NOT IN (
  SELECT child.path FROM pending_changes parent CROSS JOIN pending_changes child
- WHERE parent.item IN ('added','replaced','deleted')
+ WHERE parent.item IN ('added','replaced','deleted') AND parent.download_status<>'MERGED'
  AND child.path >= parent.path || '/' AND child.path < parent.path || '0'
 )`
 
@@ -68,126 +67,58 @@ func syncChangesInBatches(ctx context.Context, root, repository string, revision
 		return err
 	}
 	report.log("apply plan: %d/%d already committed, batch limit %d", applied, total, opts.BatchSize)
-	lastPath := ""
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
+	// 先处理无错误项，再集中补偿一次。两轮都按原始分页末尾推进，不在原地反复取失败项。
+	for _, pass := range []BatchPass{MainPass, RetryPass} {
+		if pass == RetryPass {
+			if applied == total {
+				break
+			}
+			if err := downloader.ResolveDirectoryAliases(ctx, l.db, true); err != nil {
+				return err
+			}
+			if err := l.db.QueryRow(effectiveChangesSQL).Scan(&total); err != nil {
+				return err
+			}
+			report.log("retrying %d deferred paths after the main pass", total-applied)
 		}
-		batch, err := downloader.Page(l.db, lastPath, false)
-		if err != nil {
-			return err
+		lastPath := ""
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			batch, err := downloader.Page(l.db, lastPath, pass)
+			if err != nil {
+				return err
+			}
+			if len(batch) == 0 {
+				break
+			}
+			lastPath = batch[len(batch)-1].Rel
+			ready, err := downloader.Download(ctx, l.db, batch)
+			if err != nil {
+				return err
+			}
+			n, err := applyStagedBatch(root, stage, l.db, ready, report)
+			if err != nil {
+				return err
+			}
+			applied += int64(n)
+			report.log("batch complete: %d applied, %d deferred; %d/%d committed", n, len(batch)-n, applied, total)
 		}
-		if len(batch) == 0 {
-			break
-		}
-		lastPath = batch[len(batch)-1].Rel
-		if err := downloader.Download(ctx, l.db, batch); err != nil {
-			return err
-		}
-		if err := applyStagedBatch(root, stage, l.db, batch, report); err != nil {
-			return err
-		}
-		applied += int64(len(batch))
-		report.log("batch committed: %d effective paths applied; %d/%d", len(batch), applied, total)
+	}
+	// 只有 SQLite 确认全部有效路径已提交，调用方才可以推进全局版本和删除会话。
+	var missing int64
+	if err := l.db.QueryRow(effectiveChangesSQL + ` AND c.download_status<>'APPLIED'`).Scan(&missing); err != nil {
+		return err
+	}
+	if missing != 0 {
+		return fmt.Errorf(`%d of %d paths still unresolved after the final pass; revision unchanged. See svn-lite failures --target "%s", then rerun update`, missing, total, root)
 	}
 	// Mark directory property-only changes complete for session bookkeeping.
 	if _, err := l.db.Exec(`UPDATE pending_changes SET download_status='APPLIED' WHERE kind='dir' AND item='modified'`); err != nil {
 		return err
 	}
 	report.log("all update batches applied: %d effective paths", applied)
-	return nil
-}
-
-func applyStagedBatch(root, stage string, db *sql.DB, batch []stagedChange, report *progressReporter) error {
-	if len(batch) == 0 {
-		return nil
-	}
-	backupRoot := filepath.Join(stage, "backup")
-	if err := os.RemoveAll(backupRoot); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(backupRoot, 0755); err != nil {
-		return err
-	}
-	if _, err := db.Exec(`DELETE FROM txn_entries`); err != nil {
-		return err
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	for _, entry := range batch {
-		dst := filepath.Join(root, filepath.FromSlash(entry.Rel))
-		if err := ensureNoSymlinkParents(root, dst); err != nil {
-			tx.Rollback()
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO txn_entries(path,existed) VALUES(?,?)`, entry.Rel, boolInt(pathExists(dst))); err != nil {
-			tx.Rollback()
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if _, err := db.Exec(`UPDATE update_session SET phase='applying',updated_at=? WHERE id=1`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		return err
-	}
-	journal := transactionJournal{Version: 2, Stage: filepath.Base(stage)}
-	if err := writeJournal(root, journal); err != nil {
-		return err
-	}
-	report.log("applying batch of %d paths", len(batch))
-	for i, entry := range batch {
-		dst := filepath.Join(root, filepath.FromSlash(entry.Rel))
-		backup := filepath.Join(backupRoot, filepath.FromSlash(entry.Rel))
-		if pathExists(dst) {
-			if err := os.MkdirAll(filepath.Dir(backup), 0755); err != nil {
-				return err
-			}
-			if err := os.Rename(dst, backup); err != nil {
-				return err
-			}
-		}
-		if entry.Item != "deleted" {
-			src := filepath.Join(stage, "downloads", filepath.FromSlash(entry.Rel))
-			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-				return err
-			}
-			if err := os.Rename(src, dst); err != nil {
-				return err
-			}
-		}
-		if report.enabled && (i+1)%100 == 0 {
-			report.log("batch apply progress: %d/%d", i+1, len(batch))
-		}
-	}
-	tx, err = db.Begin()
-	if err != nil {
-		return err
-	}
-	for _, entry := range batch {
-		if _, err := tx.Exec(`UPDATE pending_changes SET download_status='APPLIED',last_error='' WHERE path=?`, entry.Rel); err != nil {
-			tx.Rollback()
-			return err
-		}
-	}
-	if _, err := tx.Exec(`UPDATE update_session SET phase='diff_complete',updated_at=? WHERE id=1`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		tx.Rollback()
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if err := clearJournal(root); err != nil {
-		return err
-	}
-	if _, err := db.Exec(`DELETE FROM txn_entries`); err != nil {
-		return err
-	}
-	if err := os.RemoveAll(backupRoot); err != nil {
-		return err
-	}
 	return nil
 }
 

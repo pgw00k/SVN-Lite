@@ -1,4 +1,4 @@
-// 验证小批次失败后只重试未完成项，保留已提交文件与尚未应用的暂存内容。
+// 验证单个下载失败时，同批就绪项仍能提交，失败内容留到末尾和下次续跑。
 package app
 
 import (
@@ -48,10 +48,10 @@ func TestSmallBatchResume(t *testing.T) {
 	}
 	var states string
 	if err := s.Store.DB.QueryRow(`SELECT group_concat(download_status,',') FROM
-		(SELECT download_status FROM pending_changes ORDER BY path)`).Scan(&states); err != nil || states != "APPLIED,APPLIED,STAGED,PENDING" {
+		(SELECT download_status FROM pending_changes ORDER BY path)`).Scan(&states); err != nil || states != "APPLIED,APPLIED,APPLIED,PENDING" {
 		t.Fatalf("states=%q, err=%v", states, err)
 	}
-	if pathExists(filepath.Join(root, "b")) || !pathExists(filepath.Join(root, "c")) || pathExists(filepath.Join(stage, "backup")) {
+	if pathExists(filepath.Join(root, "b")) || pathExists(filepath.Join(root, "c")) || pathExists(filepath.Join(stage, "backup")) {
 		t.Fatal("batch boundary not respected")
 	}
 	if _, err := s.Store.Save(DiffJob{}, []Change{{"d", "deleted", "file"}}); err != nil {

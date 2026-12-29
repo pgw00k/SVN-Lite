@@ -24,6 +24,7 @@ go build -o svn-lite ./cmd/svn-lite
 svn-lite checkout --url https://svn.example.com/repos/project --revision 1000 --target ./project
 svn-lite update --target ./project
 svn-lite update --target ./project --revision 1200
+svn-lite failures --target ./project
 svn-lite info --target ./project
 svn-lite remote-info --url https://svn.example.com/repos/project
 svn-lite verify --target ./project
@@ -47,7 +48,20 @@ Use the same target to resume an existing session. The first command below saves
 - A new session first requests a recursive summary. After a transient interruption, SVN-Lite splits the unfinished directory into immediate changes and child directories. A completed directory leaves the SQLite queue permanently. An interrupted directory may replay entries, which are deduplicated by path.
 - `--diff-retries 10` allows ten additional attempts per pending directory. Splitting the directory consumes the same retry budget. `--retry-delay 5s` sets the first delay, with exponential backoff up to one minute. `--diff-idle-timeout 2m` limits time waiting for more output from `svn diff` or `svn list`. A single large, flat directory can still exhaust its retry budget.
 - Preserve `.svn-lite-tmp-r*-r*` and the root SQLite file when retrying. The session records completed directories and staged or applied operations. An interrupted legacy Diff session keeps its saved paths and starts with a shallow root comparison.
-- The default `--prefetch=false` limits normal staging to one apply batch. `--batch-size` accepts 1 through 500 paths and defaults to 500. It counts operations, so a large file or a directory export can still require substantial space. Enabling prefetch can accumulate payloads across batches and is incompatible with `--diff-only`.
+- The default `--prefetch=false` stages one batch at a time, plus any payloads waiting for a failed installation to be retried. `--batch-size` accepts 1 through 500 paths and defaults to 500. It counts operations, so a large file or a directory export can still require substantial space. Enabling prefetch can accumulate payloads across batches and is incompatible with `--diff-only`.
+
+### When individual paths fail
+
+`update` saves recoverable download, rename and deletion errors in the session database. It continues with other paths in the same and later batches, then makes one final pass over the remaining paths. Each download can use its own `--file-retries` allowance. Successful installs clear their error. A journal or database failure, failed rollback, cancellation or detected disk exhaustion stops the update.
+
+Use `failures` in another terminal to list the latest unresolved errors while the session is active. A count of zero only describes errors recorded so far. If any remain after the final pass, `update` exits with an error and retains the previous revision and the session. Resolve any local conflicts and rerun `update` with the same target. It skips committed paths and reuses available downloads.
+
+```powershell
+.\svn-lite.exe failures --target E:\MyProject
+.\svn-lite.exe update --target E:\MyProject --batch-size 10 --workers 2 --debug
+```
+
+On Windows, when an added SVN directory shares a local directory with a surviving case variant, the updater installs its distinct children individually. Ambiguous names are reported as `BLOCKED`. Keep using the current executable for sessions with these directory states. See [路径失败处理与 Windows 目录合并](docs/UPDATE-FAILURES.md).
 
 See [Diff recovery and regression notes in Chinese](docs/DIFF-RECOVERY.md) for details. The version-specific sections below describe earlier releases.
 

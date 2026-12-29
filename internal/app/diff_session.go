@@ -47,17 +47,23 @@ func prepareChangeDB(ctx context.Context, repository string, from, to int64, sta
 		Source: SVNDiffSource{Repository: repository, From: from, To: to, IdleTimeout: opts.DiffIdleTimeout},
 		Report: report, Options: opts,
 	}
+	downloader := BatchDownloader{Repository: repository, Revision: to, Stage: stage, Options: opts, Report: report}
 	if opts.Prefetch {
-		downloader := BatchDownloader{Repository: repository, Revision: to, Stage: stage, Options: opts, Report: report}
 		session.Prefetch = func() error {
 			return downloader.Prefetch(ctx, local.db)
 		}
 	}
 	count, err := session.Run(ctx, repository, from, to)
-	if err == nil && runtime.GOOS == "windows" {
-		err = session.Store.MarkCaseRenames(filepath.Dir(stage))
+	if err != nil || runtime.GOOS != "windows" {
+		return count, err
 	}
-	return count, err
+	if err := session.Store.MarkCaseRenames(filepath.Dir(stage)); err != nil {
+		return count, err
+	}
+	if err := downloader.ResolveDirectoryAliases(ctx, local.db, false); err != nil {
+		return count, err
+	}
+	return session.Store.Count()
 }
 
 func (s DiffSession) Run(ctx context.Context, repository string, from, to int64) (int64, error) {
@@ -171,7 +177,8 @@ func (s DiffSession) readChanges(ctx context.Context, job DiffJob, parsed *atomi
 		}
 		if s.Prefetch != nil {
 			if err := s.Prefetch(); err != nil {
-				s.Report.log("prefetch incomplete; will retry during download: %v", err)
+				// 个别下载错误已在下载器内记录，此处只剩下取消或无法安全继续的故障。
+				return fmt.Errorf("prefetch checkpoint: %w", err)
 			}
 		}
 		return nil
